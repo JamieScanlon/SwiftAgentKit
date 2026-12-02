@@ -834,17 +834,4 @@ import MCP
             Issue.record("Expected MCPClientError.notConnected, got \(error)")
         }
     }
-
-    @Test("MCP SDK ID.random encodes as a JSON integer")
-    func testMCPRequestIDIsInteger() throws {
-        let id = ID.random
-        guard case .number = id else {
-            Issue.record("Expected ID.random to be .number for mcpbridge compatibility")
-            return
-        }
-        let data = try JSONEncoder().encode(id)
-        let json = String(data: data, encoding: .utf8)
-        #expect(json != nil)
-        #expect(json?.contains("\"") == false, "Integer ids must not encode as JSON strings")
-    }
 }

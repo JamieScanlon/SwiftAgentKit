@@ -159,6 +159,12 @@ All modules use Swift Logging for structured logging, providing cross-platform l
 - macOS 13.0+
 - Swift 5.9+
 
+### Known issue: Xcode MCP server (`xcrun mcpbridge`) before Xcode 27
+
+Before Xcode 27, Xcode's MCP server (`xcrun mcpbridge`) only replies to JSON-RPC requests whose `id` is an integer. It ignores requests with string ids. SwiftAgentKit uses the official [MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk), which sends UUID strings as request ids. With those versions of Xcode, connecting to `mcpbridge` therefore hangs on `initialize` and never finishes.
+
+Xcode 27 fixes this: `mcpbridge` answers string and integer ids alike. If you connect SwiftAgentKit to `mcpbridge`, use Xcode 27 or later, and check the active toolchain with `xcode-select -p`. Other MCP servers are not affected.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) file for details.
