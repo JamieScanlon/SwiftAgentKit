@@ -111,6 +111,11 @@ public actor MCPManager {
     /// When the manager was initialized from a config file that set ``MCPConfig/toolCallTimeout``, that value is stored here. Otherwise `nil` (call sites fall back to the orchestrator’s default tool-call timeout).
     public private(set) var toolCallTimeout: TimeInterval? = nil
 
+    /// What a failed reconnect leaves for the next one: the client's place among ``clients``, and the server's era.
+    private var lostClients: [String: (index: Int, era: MCPProtocolEra?)] = [:]
+    /// Reconnects under way, by server. A second request for the same server waits for the first one's result.
+    private var reconnects: [String: Task<Bool, Never>] = [:]
+
     /// Subprocess handles for locally booted stdio MCP servers (used by ``shutdown()``).
     #if os(macOS) || os(Linux) || os(Windows)
     private var localServerProcesses: [String: Process] = [:]
@@ -134,6 +139,7 @@ public actor MCPManager {
     public func initialize(clients: [MCPClient]) async throws {
         toolCallTimeout = nil
         self.clients = clients
+        lostClients = [:]
         serverBootCalls = []
         remoteServers = []
         connectionFailures = [:]
@@ -152,6 +158,16 @@ public actor MCPManager {
 
     /// Disconnects MCP clients and terminates locally spawned MCP server subprocesses. Call this from app shutdown (e.g. `NSApplication.willTerminate`); it does not run when the process is killed with `SIGKILL`.
     public func shutdown() async {
+        // First, so that no reconnect starts a server while the others stop.
+        state = .notReady
+        let localServers = Set(serverBootCalls.map(\.name))
+        serverBootCalls = []
+        remoteServers = []
+        let reconnects = reconnects
+        for reconnect in reconnects.values { reconnect.cancel() }
+        // A local one may have started a process, which has to be gone when this returns.
+        for (name, reconnect) in reconnects where localServers.contains(name) { _ = await reconnect.value }
+
         #if os(macOS) || os(Linux) || os(Windows)
         let processes = localServerProcesses
         localServerProcesses.removeAll()
@@ -167,11 +183,9 @@ public actor MCPManager {
         #endif
         toolCallsJson = []
         toolCallTimeout = nil
-        serverBootCalls = []
-        remoteServers = []
+        lostClients = [:]
         connectionFailures = [:]
         globalEnvironment = .object([:])
-        state = .notReady
     }
     
     /// Dispatches a tool call to the first MCP client that handles it. Each client uses its own resolved timeout (per-server config, then root MCP config, then `orchestratorDefaultTimeout`).
@@ -299,23 +313,53 @@ public actor MCPManager {
     /// Disconnects the named client, reconnects (local stdio re-boot or remote reconnect),
     /// re-runs tools/list, and rebuilds tool JSON. Does **not** retry a hung tool call.
     ///
-    /// Requires config-file initialization (``initialize(configFileURL:)``) so boot/remote
-    /// descriptors are available. After ``initialize(clients:)`` only, this returns `false`.
+    /// It works for every server in the configuration, also one that never connected or whose last reconnect failed.
+    /// ``connectionFailures`` has the reason of a failure. Until a reconnect succeeds, the server has no client and no
+    /// tools. A call for a server that is already being reconnected waits for that attempt and returns its result.
     ///
-    /// - Returns: `true` on success; `false` if no client matched or reconnect failed (logged).
+    /// Requires config-file initialization (``initialize(configFileURL:)``) so boot/remote
+    /// descriptors are available. After ``initialize(clients:)`` only, this returns `false` and leaves the client as
+    /// it is.
+    ///
+    /// - Returns: `true` on success; `false` if the configuration has no such server or the reconnect failed (logged).
     public func reconnectClient(named name: String) async -> Bool {
-        guard let index = await indexOfClient(named: name) else {
+        if let running = reconnects[name] { return await running.value }
+        guard serverBootCalls.contains(where: { $0.name == name }) || remoteServers.contains(where: { $0.name == name })
+        else {
             logger.warning(
-                "reconnectClient: no MCP client matched name",
+                "reconnectClient: no configured MCP server has this name",
                 metadata: SwiftAgentKitLogging.metadata(("server", .string(name)))
             )
             return false
         }
+        guard state == .initialized else {
+            logger.warning(
+                "reconnectClient: the manager is still connecting its servers",
+                metadata: SwiftAgentKitLogging.metadata(("server", .string(name)))
+            )
+            return false
+        }
+        let reconnect = Task {
+            let succeeded = await performReconnect(named: name)
+            reconnects[name] = nil
+            return succeeded
+        }
+        reconnects[name] = reconnect
+        return await withTaskCancellationHandler {
+            await reconnect.value
+        } onCancel: {
+            reconnect.cancel()
+        }
+    }
 
-        let existing = clients[index]
-        let lastEra = await existing.connectionInfo?.era
-        await existing.shutdown()
-        clients.remove(at: index)
+    private func performReconnect(named name: String) async -> Bool {
+        if let index = await indexOfClient(named: name) {
+            let existing = clients.remove(at: index)
+            lostClients[name] = (index, await existing.connectionInfo?.era)
+            await existing.shutdown()
+            await buildToolsJson()
+        }
+        let lastEra = lostClients[name]?.era
 
         #if os(macOS) || os(Linux) || os(Windows)
         if let process = localServerProcesses.removeValue(forKey: name) {
@@ -334,10 +378,11 @@ public actor MCPManager {
             )
             switch result {
             case .success(_, let client, let process):
-                let insertAt = min(index, clients.count)
-                clients.insert(client, at: insertAt)
+                guard await restore(client, named: name) else {
+                    Shell.terminateProcess(process.value)
+                    return false
+                }
                 localServerProcesses[name] = process.value
-                connectionFailures[name] = nil
                 await buildToolsJson()
                 logger.info(
                     "Reconnected local MCP client",
@@ -371,9 +416,7 @@ public actor MCPManager {
                 let effectiveOAuthHandler = oauthHandler ?? MCPOAuthHandler()
                 try await effectiveOAuthHandler.connectToRemoteServer(
                     client: client, config: remoteConfig, rememberedEra: await rememberedEra?(name) ?? lastEra)
-                let insertAt = min(index, clients.count)
-                clients.insert(client, at: insertAt)
-                connectionFailures[name] = nil
+                guard await restore(client, named: name) else { return false }
                 await buildToolsJson()
                 logger.info(
                     "Reconnected remote MCP client",
@@ -393,11 +436,19 @@ public actor MCPManager {
             }
         }
 
-        logger.warning(
-            "reconnectClient requires config-backed initialization; no boot or remote config for server",
-            metadata: SwiftAgentKitLogging.metadata(("server", .string(name)))
-        )
         return false
+    }
+
+    /// Puts a reconnected client back in its place, unless the manager was shut down meanwhile.
+    private func restore(_ client: MCPClient, named name: String) async -> Bool {
+        guard state == .initialized, !Task.isCancelled else {
+            await client.shutdown()
+            return false
+        }
+        clients.insert(client, at: min(lostClients[name]?.index ?? clients.count, clients.count))
+        lostClients[name] = nil
+        connectionFailures[name] = nil
+        return true
     }
 
     private func indexOfClient(named name: String) async -> Int? {
@@ -491,6 +542,7 @@ public actor MCPManager {
         serverBootCalls = config.serverBootCalls
         remoteServers = config.remoteServers
         globalEnvironment = config.globalEnvironment
+        lostClients = [:]
         connectionFailures = [:]
         var failedServers: [String] = []
         

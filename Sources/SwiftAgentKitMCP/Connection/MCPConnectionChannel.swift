@@ -71,6 +71,12 @@ actor MCPAttemptTransport: Transport {
     private var isAccepted = false
     private(set) var reply: MCPHandshakeReply?
 
+    /// Subscriptions asked for that the server hasn't ended, by request ID. The SDK asks again for one that ended.
+    private var subscriptions: Set<String> = []
+    private var hasLostSubscription = false
+    private var reopenCount = 0
+    private var reopenHandler: (@Sendable (Int) async -> Void)?
+
     init(channel: MCPConnectionChannel) {
         self.channel = channel
         logger = channel.base.logger
@@ -83,7 +89,41 @@ actor MCPAttemptTransport: Transport {
         handshakeID = nil
     }
 
+    /// `handler` gets the number of repeated requests so far.
+    func onSubscriptionReopen(_ handler: @escaping @Sendable (Int) async -> Void) {
+        reopenHandler = handler
+    }
+
+    /// A response to a subscription request, success or error, ends the subscription.
+    private func noteEndedSubscription(_ message: Data) {
+        // Looking for the ID first spares decoding every large result.
+        for id in subscriptions where message.range(of: Data(id.utf8)) != nil {
+            guard let object = try? JSONDecoder().decode(JSONValue.self, from: message),
+                object["method"] == nil, object["id"]?.jsonString == id
+            else { continue }
+            subscriptions.remove(id)
+            hasLostSubscription = true
+            return
+        }
+    }
+
+    private func noteSubscriptionRequest(_ data: Data) {
+        guard data.range(of: Self.subscriptionMethod) != nil,
+            let object = try? JSONDecoder().decode(JSONValue.self, from: data),
+            object["method"]?.stringValue == OpenSubscriptionStream.name, let id = object["id"]
+        else { return }
+        subscriptions.insert(id.jsonString)
+        guard hasLostSubscription else { return }
+        hasLostSubscription = false
+        reopenCount += 1
+        if let reopenHandler { Task { [reopenCount] in await reopenHandler(reopenCount) } }
+    }
+
+    /// Without the slash, which JSON may escape.
+    private static let subscriptionMethod = Data("subscriptions".utf8)
+
     func deliver(_ message: Data) {
+        noteEndedSubscription(message)
         if let handshakeID, reply == nil, let object = try? JSONDecoder().decode(JSONValue.self, from: message),
             object["id"] == handshakeID, object["method"] == nil
         {
@@ -120,6 +160,7 @@ actor MCPAttemptTransport: Transport {
         {
             handshakeID = object["id"]
         }
+        noteSubscriptionRequest(data)
         try await channel.base.send(data, options: options)
     }
 
@@ -131,7 +172,11 @@ actor MCPAttemptTransport: Transport {
 
     @discardableResult
     func abandonRequest(_ id: ID) async -> Bool {
-        await channel.base.abandonRequest(id)
+        // The client gave this one up itself.
+        if !subscriptions.isEmpty, let id = try? JSONEncoder().encode(id) {
+            subscriptions.remove(String(decoding: id, as: UTF8.self))
+        }
+        return await channel.base.abandonRequest(id)
     }
 
     func authorizationEnd(of id: ID) async -> ContinuousClock.Instant? {

@@ -102,21 +102,40 @@ public enum MCPInputResponse: Sendable, Equatable {
 
 /// Answers the requests a legacy server sends while a call runs.
 ///
-/// The client declares only the capabilities in ``kinds``, and answers "method not found" to everything else. The
-/// closure may take as long as the call does; its task is cancelled when the call is.
+/// The client declares only the capabilities for the kinds of the server's era, and answers "method not found" to
+/// everything else. The closure may take as long as the call does; its task is cancelled when the call is.
 public struct MCPInputRequestHandler: Sendable {
-    public var kinds: Set<MCPInputRequest.Kind>
+    /// What a legacy server may ask for. Its requests go to ``respond``.
+    public var legacyKinds: Set<MCPInputRequest.Kind>
+    /// What a modern server may ask for. Its requests come back in ``MCPCallToolOutcome/inputRequests``.
+    public var modernKinds: Set<MCPInputRequest.Kind>
     public var respond: @Sendable (MCPInputRequest) async throws -> MCPInputResponse
 
+    /// The same kinds for both eras.
     public init(
         kinds: Set<MCPInputRequest.Kind>,
         respond: @escaping @Sendable (MCPInputRequest) async throws -> MCPInputResponse
     ) {
-        self.kinds = kinds
+        self.init(legacyKinds: kinds, modernKinds: kinds, respond: respond)
+    }
+
+    /// Different kinds by era, for a host that doesn't know the server's era before it connects. For example, a host
+    /// that can't keep a legacy call open while a person answers declares elicitation for the modern era only.
+    public init(
+        legacyKinds: Set<MCPInputRequest.Kind>,
+        modernKinds: Set<MCPInputRequest.Kind>,
+        respond: @escaping @Sendable (MCPInputRequest) async throws -> MCPInputResponse
+    ) {
+        self.legacyKinds = legacyKinds
+        self.modernKinds = modernKinds
         self.respond = respond
     }
 
-    var capabilities: Client.Capabilities {
+    public func kinds(for era: MCPProtocolEra) -> Set<MCPInputRequest.Kind> {
+        era == .legacy ? legacyKinds : modernKinds
+    }
+
+    static func capabilities(for kinds: Set<MCPInputRequest.Kind>) -> Client.Capabilities {
         var capabilities = Client.Capabilities()
         if kinds.contains(.formElicitation) || kinds.contains(.urlElicitation) {
             capabilities.elicitation = .init(

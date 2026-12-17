@@ -26,6 +26,7 @@ actor MCPEraNegotiator {
     struct Connection: Sendable {
         var client: Client
         var info: MCPServerConnectionInfo
+        var transport: MCPAttemptTransport
     }
 
     private enum Handshake {
@@ -288,7 +289,7 @@ actor MCPEraNegotiator {
                 capabilities: capabilities,
                 instructions: connection.instructions,
                 detection: trace)
-            return .connected(Connection(client: client, info: info))
+            return .connected(Connection(client: client, info: info, transport: transport))
         } catch {
             return try await classify(
                 error, of: handshake, reply: await transport.reply, remote: remote, since: start)

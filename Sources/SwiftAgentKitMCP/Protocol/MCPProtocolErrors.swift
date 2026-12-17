@@ -117,3 +117,17 @@ public struct MCPUnsupportedResultTypeError: Error, Sendable, Equatable, Localiz
         "MCP tool '\(toolName)' returned a '\(resultType)' result, which this call can't handle"
     }
 }
+
+/// The server didn't answer a request in time. The request was cancelled, and the connection is still open.
+public struct MCPRequestTimeoutError: LocalizedError, Sendable, Equatable {
+    public let method: String
+    /// In seconds.
+    public let timeout: TimeInterval
+
+    public init(method: String, timeout: TimeInterval) {
+        self.method = method
+        self.timeout = timeout
+    }
+
+    public var errorDescription: String? { "The MCP server didn't answer \(method) within \(timeout) seconds" }
+}

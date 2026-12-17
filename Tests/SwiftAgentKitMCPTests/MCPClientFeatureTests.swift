@@ -124,6 +124,46 @@ struct MCPResultAndCatalogTests {
         await client.shutdown()
     }
 
+    @Test("A page that never comes ends at the limit, and the connection goes on", arguments: [true, false])
+    func listingLimit(overHTTP: Bool) async throws {
+        let isSilent = Shared(false)
+        let client = MCPClient(name: "test", connectionTimeout: 0.5)
+        let http = try await ScriptedHTTPServer(Standard.modern { request in
+            request.method?.hasSuffix("/list") == true && isSilent.value ? .stream([], end: .staysOpen) : nil
+        })
+        let stdio = ScriptedStdioServer { request in
+            switch request.method {
+            case "initialize": return [Standard.initialize(request)]
+            case "tools/list" where !isSilent.value: return [Standard.tools(request)]
+            case "tools/call": return [Standard.text(request, "done")]
+            default: return []
+            }
+        }
+        if overHTTP {
+            try await client.connectToRemoteServer(serverURL: http.url)
+        } else {
+            try await client.connect(inPipe: stdio.input, outPipe: stdio.output)
+        }
+        isSilent.value = true
+        let start = ContinuousClock.now
+        await #expect(throws: MCPRequestTimeoutError(method: "tools/list", timeout: 0.2)) {
+            _ = try await client.listTools(timeout: .milliseconds(200))
+        }
+        // Without a limit of its own the client's applies.
+        await #expect(throws: MCPRequestTimeoutError(method: "tools/list", timeout: 0.5)) {
+            _ = try await client.listTools()
+        }
+        await #expect(throws: MCPRequestTimeoutError(method: "prompts/list", timeout: 0.2)) {
+            _ = try await client.listPrompts(timeout: .milliseconds(200))
+        }
+        #expect(ContinuousClock.now - start < .seconds(3))
+        #expect(await client.state == .connected)
+        #expect(try await client.callToolRaw(name: "echo", arguments: [:]).content == [.text("done")])
+        isSilent.value = false
+        #expect(try await client.listTools().items.map(\.name) == ["echo"])
+        await client.shutdown()
+    }
+
     @Test("Definitions keep title, annotations and raw schemas, and no $ref is fetched")
     func definitions() async throws {
         let schemas = try await ScriptedHTTPServer { _ in .json([:]) }
@@ -317,6 +357,103 @@ struct MCPServerInitiatedTests {
         await client.shutdown()
     }
 
+    @Test("Each repeated subscription request is reported, over HTTP")
+    func reopenedOverHTTP() async throws {
+        let server = try await ScriptedHTTPServer(Standard.modern { request in
+            switch request.method {
+            case "server/discover":
+                return .json(Standard.discover(
+                    request, capabilities: ["tools": ["listChanged": true], "prompts": ["listChanged": true]]))
+            case "subscriptions/listen": return .stream([Self.acknowledged(request)], end: .dropped)
+            default: return nil
+            }
+        })
+        let counts = Shared<[Int]>([])
+        let client = try await MCPClient.connected(to: server)
+        await client.onSubscriptionReopen { count in counts.value += [count] }
+        await client.onListChanged([.tools]) { _ in }
+        #expect(await eventually { counts.value == [1, 2] })
+        #expect(server.count("subscriptions/listen") == 3)
+        await client.shutdown()
+    }
+
+    @Test("Changing what is listened for isn't a reopened subscription, over stdio")
+    func replacedOverStdio() async throws {
+        let server = ScriptedStdioServer { request in
+            switch request.method {
+            case "server/discover":
+                return [Standard.discover(
+                    request, capabilities: ["tools": ["listChanged": true], "prompts": ["listChanged": true]])]
+            case "tools/list": return [Standard.tools(request)]
+            case "subscriptions/listen": return [Self.acknowledged(request)]
+            default: return []
+            }
+        }
+        @Sendable func listens() -> [ScriptedRequest] { server.requests.filter { $0.method == "subscriptions/listen" } }
+        let counts = Shared<[Int]>([])
+        let client = MCPClient(name: "test", connectionTimeout: 5)
+        await client.onSubscriptionReopen { count in counts.value += [count] }
+        try await client.connect(inPipe: server.input, outPipe: server.output, protocolPin: .modern)
+        await client.onListChanged([.tools]) { _ in }
+        #expect(await eventually { listens().count == 1 })
+        await client.onListChanged([.prompts]) { _ in }
+        #expect(await eventually { listens().last?.params?["notifications"] == ["promptsListChanged": true] })
+        await client.onListChanged(handler: nil)
+        await client.onListChanged([.tools]) { _ in }
+        #expect(await eventually { listens().last?.params?["notifications"] == ["toolsListChanged": true] })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(counts.value == [])
+
+        // The server ends it: a result is the end of a subscription.
+        server.write(try #require(listens().last).result(["resultType": "complete"]))
+        #expect(await eventually { counts.value == [1] })
+        await client.shutdown()
+    }
+
+    private static func acknowledged(_ request: ScriptedRequest) -> JSONValue {
+        ["jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged", "params": [
+            "_meta": ["io.modelcontextprotocol/subscriptionId": request.body["id"] ?? .null],
+            "notifications": request.params?["notifications"] ?? [:],
+        ]]
+    }
+
+    @Test("Input kinds are declared by the server's era, which detection finds", arguments: [MCPProtocolEra.legacy, .modern])
+    func kindsByEra(era: MCPProtocolEra) async throws {
+        let server = try await ScriptedHTTPServer(era == .modern ? Standard.modern() : Standard.legacy())
+        let client = MCPClient(name: "test", connectionTimeout: 5)
+        await client.setInputRequestHandler(
+            MCPInputRequestHandler(legacyKinds: [.roots], modernKinds: [.roots, .formElicitation]) { _ in .roots([]) })
+        try await client.connectToRemoteServer(serverURL: server.url)
+        #expect(await client.connectionInfo?.era == era)
+        // HTTP detection always starts modern.
+        let modern = server.requests.first?.params?["_meta"]?["io.modelcontextprotocol/clientCapabilities"]
+        #expect(modern?["roots"] != nil)
+        #expect(modern?["elicitation"] != nil)
+        if era == .legacy {
+            let legacy = try #require(server.last("initialize")?.params?["capabilities"])
+            #expect(legacy["roots"] != nil)
+            #expect(legacy["elicitation"] == nil)
+        }
+        await client.shutdown()
+    }
+
+    @Test("A legacy question of a kind declared only for the modern era is refused")
+    func legacyQuestionNotDeclared() async throws {
+        let reply = Shared<JSONValue?>(nil)
+        let server = Self.asking(Self.elicitation, reply: reply)
+        let client = MCPClient(name: "test", connectionTimeout: 5)
+        await client.setInputRequestHandler(
+            MCPInputRequestHandler(legacyKinds: [], modernKinds: [.formElicitation]) { _ in
+                Issue.record("The handler was asked")
+                return .elicitationDeclined
+            })
+        try await client.connect(inPipe: server.input, outPipe: server.output)
+        #expect(server.requests.first?.params?["capabilities"] == [:])
+        _ = try await client.callToolRaw(name: "echo", arguments: [:], timeout: .seconds(5))
+        #expect(reply.value?["error"]?["code"] == -32601)
+        await client.shutdown()
+    }
+
     @Test("Server logs go to their handler and not into results")
     func logging() async throws {
         let server = try await ScriptedHTTPServer(Standard.modern { request in
@@ -424,6 +561,107 @@ struct MCPManagerRoutingTests {
         #expect(await client.connectionInfo?.detection.source == .remembered)
         let declared = up.requests.first?.params?["_meta"]?["io.modelcontextprotocol/clientCapabilities"]
         #expect(declared?["roots"] != nil)
+        await manager.shutdown()
+    }
+
+    // MARK: - Reconnecting
+
+    private func manager(_ servers: [(String, ScriptedHTTPServer)]) async throws -> MCPManager {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let entries = servers.map { "\"\($0.0)\": {\"url\": \"\($0.1.url)\", \"maxRetries\": 0}" }.joined(separator: ", ")
+        try Data("{\"mcpServers\": {}, \"remoteServers\": {\(entries)}}".utf8).write(to: url)
+        let manager = MCPManager(connectionTimeout: 5)
+        try await manager.initialize(configFileURL: url)
+        return manager
+    }
+
+    private func names(_ manager: MCPManager) async -> [String] {
+        var names: [String] = []
+        for client in await manager.clients { names.append(await client.name) }
+        return names
+    }
+
+    @Test("A server whose reconnect failed can be reconnected, and gets its place back")
+    func reconnectAfterFailure() async throws {
+        let isDown = Shared(false)
+        let flaky = try await ScriptedHTTPServer(Standard.modern { _ in isDown.value ? .status(503) : nil })
+        let steady = try await ScriptedHTTPServer(Standard.modern())
+        let manager = try await manager([("flaky", flaky), ("steady", steady)])
+        let order = await names(manager)
+        #expect(order.sorted() == ["flaky", "steady"])
+
+        isDown.value = true
+        for _ in 0..<2 {
+            #expect(await manager.reconnectClient(named: "flaky") == false)
+            #expect(await names(manager) == ["steady"])
+            #expect(await manager.toolCallsJsonString?.components(separatedBy: "Echoes").count == 2)
+            #expect(await manager.connectionFailures["flaky"]?.httpStatus == 503)
+        }
+        isDown.value = false
+        #expect(await manager.reconnectClient(named: "flaky"))
+        #expect(await names(manager) == order)
+        #expect(await manager.toolCallsJsonString?.components(separatedBy: "Echoes").count == 3)
+        #expect(await manager.connectionFailures.isEmpty)
+        #expect(await manager.reconnectClient(named: "unknown") == false)
+        await manager.shutdown()
+    }
+
+    @Test("A server that was down at the start can be connected later")
+    func reconnectAfterFailedStart() async throws {
+        let isDown = Shared(true)
+        let server = try await ScriptedHTTPServer(Standard.modern { _ in isDown.value ? .status(503) : nil })
+        let manager = try await manager([("late", server)])
+        #expect(await manager.clients.isEmpty)
+        isDown.value = false
+        #expect(await manager.reconnectClient(named: "late"))
+        #expect(await manager.client(owningTool: "echo") != nil)
+        await manager.shutdown()
+    }
+
+    @Test("Reconnects of one server at the same time are one attempt")
+    func simultaneousReconnects() async throws {
+        let server = try await ScriptedHTTPServer(Standard.modern { request in
+            if request.method == "server/discover" { try? await Task.sleep(for: .milliseconds(200)) }
+            return nil
+        })
+        let manager = try await manager([("web", server)])
+        let before = server.count("server/discover")
+        let results = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0..<4 { group.addTask { await manager.reconnectClient(named: "web") } }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+        #expect(results == [true, true, true, true])
+        #expect(await names(manager) == ["web"])
+        #expect(server.count("server/discover") == before + 1)
+        await manager.shutdown()
+    }
+
+    @Test("Shutting down ends a reconnect, and nothing comes back afterwards")
+    func shutdownDuringReconnect() async throws {
+        let isSlow = Shared(false)
+        let server = try await ScriptedHTTPServer(Standard.modern { _ in
+            if isSlow.value { try? await Task.sleep(for: .milliseconds(500)) }
+            return nil
+        })
+        let manager = try await manager([("web", server)])
+        isSlow.value = true
+        let before = server.requests.count
+        let reconnect = Task { await manager.reconnectClient(named: "web") }
+        #expect(await eventually { server.requests.count > before })
+        await manager.shutdown()
+        #expect(await reconnect.value == false)
+        #expect(await manager.clients.isEmpty)
+        #expect(await manager.reconnectClient(named: "web") == false)
+    }
+
+    @Test("A client the manager can't reconnect is left as it is")
+    func reconnectWithoutConfiguration() async throws {
+        let server = try await ScriptedHTTPServer(Standard.modern())
+        let manager = MCPManager()
+        try await manager.initialize(clients: [try await MCPClient.connected(to: server)])
+        #expect(await manager.reconnectClient(named: "test") == false)
+        #expect(await manager.client(owningTool: "echo")?.state == .connected)
         await manager.shutdown()
     }
 }

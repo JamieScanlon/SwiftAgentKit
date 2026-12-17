@@ -161,6 +161,9 @@ public actor MCPClient {
             }
             client = connection.client
             connectionInfo = connection.info
+            await connection.transport.onSubscriptionReopen { [weak self] count in
+                await self?.subscriptionReopened(count, generation: generation)
+            }
             detectionTrace = connection.info.detection
             state = .connected
             logger.info(
@@ -182,11 +185,14 @@ public actor MCPClient {
 
     /// The SDK client for one handshake attempt, with everything the host installed.
     private func makeClient(_ mode: Client.ProtocolMode) async -> Client {
+        let era: MCPProtocolEra
+        if case .handshake = mode { era = .legacy } else { era = .modern }
+        let kinds = inputRequestHandler?.kinds(for: era) ?? []
         let client = Client(
-            name: name, version: version, capabilities: inputRequestHandler?.capabilities ?? .init(),
+            name: name, version: version, capabilities: MCPInputRequestHandler.capabilities(for: kinds),
             configuration: Client.Configuration(
                 isStrict: isStrict, protocolMode: mode, multiRoundTrip: .init(isEnabled: false)))
-        for kind in inputRequestHandler?.kinds ?? [] {
+        for kind in kinds {
             switch kind {
             case .formElicitation, .urlElicitation: await install(RawCreateElicitation.self, on: client)
             case .roots: await install(RawListRoots.self, on: client)
@@ -734,33 +740,60 @@ public actor MCPClient {
 
     // MARK: - Catalog
 
+    /// Runs a read with a time limit. When it runs out the request is cancelled and the connection stays open, so calls
+    /// in flight aren't affected.
+    private func limited<T: Sendable>(
+        _ method: String, _ timeout: Duration?, _ read: @escaping @Sendable (Client) async throws -> T
+    ) async throws -> T {
+        let client = try connectedClient()
+        do {
+            return try await withWallClock(timeout ?? .seconds(connectionTimeout), onTimeout: {}) {
+                try await read(client)
+            }
+        } catch let timeout as WallClockTimeout {
+            throw MCPRequestTimeoutError(method: method, timeout: timeout.limit.timeInterval)
+        }
+    }
+
     /// One page of the server's tools, with its freshness hints. It doesn't change ``tools``.
-    public func listTools(cursor: String? = nil) async throws -> MCPListPage<MCPToolDescriptor> {
-        let page = try await connectedClient().listTools(cursor: cursor)
+    /// - Parameters:
+    ///   - cursor: The `nextCursor` of the page before; `nil` for the first one.
+    ///   - timeout: How long to wait for this page. `nil` uses ``connectionTimeout``. When it runs out, this throws
+    ///     ``MCPRequestTimeoutError`` and the connection stays open.
+    public func listTools(
+        cursor: String? = nil, timeout: Duration? = nil
+    ) async throws -> MCPListPage<MCPToolDescriptor> {
+        let page = try await limited(ListTools.name, timeout) { try await $0.listTools(cursor: cursor) }
         return MCPListPage(
             items: page.tools.map { MCPToolDescriptor($0) }, nextCursor: page.nextCursor,
             ttlMs: page.timeToLive?.wholeMilliseconds, cacheScope: MCPCacheScope(page.cacheScope))
     }
 
-    /// One page of the server's resources, with its freshness hints.
-    public func listResources(cursor: String? = nil) async throws -> MCPListPage<MCPResourceDescriptor> {
-        let page = try await connectedClient().listResources(cursor: cursor)
+    /// One page of the server's resources, with its freshness hints. See ``listTools(cursor:timeout:)``.
+    public func listResources(
+        cursor: String? = nil, timeout: Duration? = nil
+    ) async throws -> MCPListPage<MCPResourceDescriptor> {
+        let page = try await limited(ListResources.name, timeout) { try await $0.listResources(cursor: cursor) }
         return MCPListPage(
             items: page.resources.map { MCPResourceDescriptor($0) }, nextCursor: page.nextCursor,
             ttlMs: page.timeToLive?.wholeMilliseconds, cacheScope: MCPCacheScope(page.cacheScope))
     }
 
-    /// One page of the server's resource templates, with its freshness hints.
-    public func listResourceTemplates(cursor: String? = nil) async throws -> MCPListPage<MCPResourceTemplateDescriptor> {
-        let page = try await connectedClient().listResourceTemplates(cursor: cursor)
+    /// One page of the server's resource templates, with its freshness hints. See ``listTools(cursor:timeout:)``.
+    public func listResourceTemplates(
+        cursor: String? = nil, timeout: Duration? = nil
+    ) async throws -> MCPListPage<MCPResourceTemplateDescriptor> {
+        let page = try await limited(ListResourceTemplates.name, timeout) { try await $0.listResourceTemplates(cursor: cursor) }
         return MCPListPage(
             items: page.templates.map { MCPResourceTemplateDescriptor($0) }, nextCursor: page.nextCursor,
             ttlMs: page.timeToLive?.wholeMilliseconds, cacheScope: MCPCacheScope(page.cacheScope))
     }
 
-    /// One page of the server's prompts, with its freshness hints.
-    public func listPrompts(cursor: String? = nil) async throws -> MCPListPage<MCPPromptDescriptor> {
-        let page = try await connectedClient().listPrompts(cursor: cursor)
+    /// One page of the server's prompts, with its freshness hints. See ``listTools(cursor:timeout:)``.
+    public func listPrompts(
+        cursor: String? = nil, timeout: Duration? = nil
+    ) async throws -> MCPListPage<MCPPromptDescriptor> {
+        let page = try await limited(ListPrompts.name, timeout) { try await $0.listPrompts(cursor: cursor) }
         return MCPListPage(
             items: page.prompts.map { MCPPromptDescriptor($0) }, nextCursor: page.nextCursor,
             ttlMs: page.timeToLive?.wholeMilliseconds, cacheScope: MCPCacheScope(page.cacheScope))
@@ -783,7 +816,7 @@ public actor MCPClient {
     ///
     /// It is off by default. On a modern server this keeps a `subscriptions/listen` request open for `kinds`, and
     /// opens it again with backoff when it ends. The client doesn't read the list again by itself: use
-    /// ``listTools(cursor:)`` or ``refreshTools()``.
+    /// ``listTools(cursor:timeout:)`` or ``refreshTools()``.
     public func onListChanged(
         _ kinds: Set<MCPListKind> = Set(MCPListKind.allCases),
         handler: (@Sendable (MCPListKind) async -> Void)?
@@ -822,6 +855,23 @@ public actor MCPClient {
     private func listChanged(_ kind: MCPListKind) async {
         guard listChangedKinds.contains(kind) else { return }
         await listChangedHandler?(kind)
+    }
+
+    /// Calls `handler` each time the client has to ask a modern server again for a subscription, because the server
+    /// ended it, the stream was lost or the server refused it. A rising count is the sign of an unstable server.
+    ///
+    /// `handler` gets the number of times on this connection. A change of ``onListChanged(_:handler:)`` doesn't count.
+    /// Attempts are spaced out, from one second up to a minute. The setting is kept for later connections.
+    public func onSubscriptionReopen(_ handler: (@Sendable (_ count: Int) async -> Void)?) {
+        subscriptionReopenHandler = handler
+    }
+
+    private func subscriptionReopened(_ count: Int, generation: Int) async {
+        guard generation == self.generation else { return }
+        logger.info(
+            "Asking the MCP server again for a subscription that ended",
+            metadata: SwiftAgentKitLogging.metadata(("client", .string(name)), ("count", .stringConvertible(count))))
+        await subscriptionReopenHandler?(count)
     }
 
     // MARK: - Server logging
@@ -880,6 +930,7 @@ public actor MCPClient {
     /// Call it before connecting: capabilities are sent with the handshake. The declared kinds also tell a modern
     /// server what it may ask for, but its requests come back from
     /// ``callToolRaw(name:arguments:meta:inputResponses:requestState:timeout:)`` instead of going to the handler.
+    /// The kinds can differ by era, see ``MCPInputRequestHandler/init(legacyKinds:modernKinds:respond:)``.
     /// Without a handler the client declares nothing and answers "method not found".
     ///
     /// The handler's task is cancelled when the call it belongs to is cancelled or ends. MCP doesn't say which call a
@@ -910,7 +961,7 @@ public actor MCPClient {
         guard let handler = inputRequestHandler, let kind else {
             throw MCPError.methodNotFound("Unknown method: \(method)")
         }
-        guard handler.kinds.contains(kind) else {
+        guard handler.kinds(for: connectionInfo?.era ?? .legacy).contains(kind) else {
             throw MCPError.invalidParams("The client doesn't support this kind of request")
         }
         let id = UUID()
@@ -1024,6 +1075,7 @@ public actor MCPClient {
     private var listChangedKinds: Set<MCPListKind> = []
     private var listChangedHandler: (@Sendable (MCPListKind) async -> Void)?
     private var listChangedRegistrations: [NotificationHandlerRegistration] = []
+    private var subscriptionReopenHandler: (@Sendable (_ count: Int) async -> Void)?
     private var logLevel: MCPServerLogLevel?
     private var logHandler: (@Sendable (MCPServerLogMessage) async -> Void)?
     private var hasRequestedLogs = false

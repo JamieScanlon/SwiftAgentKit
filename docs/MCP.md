@@ -41,7 +41,7 @@ The MCP module follows a **separation of concerns** architecture:
 ### Local subprocess lifecycle
 
 - **`MCPManager.shutdown()`** disconnects clients and terminates subprocesses that were started from configuration. Call it from normal app teardown (for example `NSApplication.willTerminate` or a CLI `defer`). If you boot servers only via ``MCPServerManager``, retain each returned ``Process`` and call ``Shell/terminateProcess(_:gracePeriod:)`` when finished.
-- **`MCPManager.reconnectClient(named:)`** disconnects a named client, terminates its local subprocess when config-booted, re-boots or re-connects using descriptors from the last ``initialize(configFileURL:)``, re-runs `tools/list`, and rebuilds tool JSON. It does **not** retry a hung tool call. Returns `false` after ``initialize(clients:)`` (no stored boot/remote config) or when the name is unknown / reconnect fails.
+- **`MCPManager.reconnectClient(named:)`** disconnects a named client, terminates its local subprocess when config-booted, boots or connects it again from the last ``initialize(configFileURL:)``, re-runs `tools/list`, and rebuilds tool JSON. It works for every configured server, also one that never connected or whose last reconnect failed, so you can call it again until it succeeds. ``MCPManager/connectionFailures`` has the reason of a failure. Reconnects of one server at the same time share one attempt. It does **not** retry a hung tool call. It returns `false` after ``initialize(clients:)`` (no stored configuration), when the name is unknown, or when the reconnect fails.
 - **`useShell`**: Set `useShell: true` on ``MCPConfig/ServerBootCall`` only when you need shell features in `command`/`args`. The default (`false`) launches through `/usr/bin/env` on Apple platforms so the top-level child is easier to terminate.
 - **Abrupt exit**: If the host process is killed with `SIGKILL` or crashes, Swift teardown does not run; subprocess cleanup requires cooperative shutdown or OS-specific mechanisms outside this library.
 
@@ -100,9 +100,10 @@ await client.onListChanged([.tools]) { _ in try? await client.refreshTools() }
 try await client.setServerLogging(level: .warning) { message in print(message.data) }
 ```
 
-- The handler answers **legacy** servers, which ask during a call. Only its kinds are declared. Without a handler the client declares none and answers "method not found". Modern servers ask through `input_required` results instead.
+- The handler answers **legacy** servers, which ask during a call. Only its kinds are declared. `MCPInputRequestHandler(legacyKinds:modernKinds:respond:)` declares different kinds by era, which helps when you don't know the era before connecting. Without a handler the client declares none and answers "method not found". Modern servers ask through `input_required` results instead.
 - The handler is cancelled with its call. MCP doesn't say which call a request belongs to, so with several in flight it is cancelled when the last of them ends.
-- `listTools`, `listResources`, `listResourceTemplates` and `listPrompts` return one page with its `ttlMs` and `cacheScope`.
+- `listTools`, `listResources`, `listResourceTemplates` and `listPrompts` return one page with its `ttlMs` and `cacheScope`. Each takes a `timeout`, which is the client's `connectionTimeout` by default. When it runs out they throw ``MCPRequestTimeoutError`` and the connection stays open.
+- `onSubscriptionReopen(_:)` reports each time the client has to ask a modern server again for a subscription that ended or was refused, with the count for this connection. A rising count is the sign of an unstable server.
 
 ## New Architecture: Step-by-Step Usage
 
