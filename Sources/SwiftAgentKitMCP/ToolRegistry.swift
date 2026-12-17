@@ -84,7 +84,7 @@ public actor ToolRegistry {
         )
         
         // Convert MCP.Value to JSON types for the handler
-        let args = arguments.mapValues { MCPValueJSONConversion.convert($0) }
+        let args = MCPValueJSONConversion.convert(arguments)
         
         do {
             let result: MCPToolResult
@@ -136,35 +136,6 @@ public actor ToolRegistry {
         tools.removeAll()
         logger.info("Cleared all tools")
     }
-    
-    // MARK: - Private Helper Methods
-    
-    /// Convert MCP.Value to Any
-    private func convertMCPValueToAny(_ value: MCP.Value) -> Any {
-        switch value {
-        case .null:
-            return NSNull()
-        case .bool(let bool):
-            return bool
-        case .int(let int):
-            return int
-        case .double(let double):
-            return double
-        case .string(let string):
-            return string
-        case .data(_, let data):
-            return data
-        case .array(let array):
-            return array.map { convertMCPValueToAny($0) }
-        case .object(let object):
-            return object.mapValues { convertMCPValueToAny($0) }
-        }
-    }
-    
-    /// Convert MCP.Value to JSON types
-    private func convertMCPValueToJSON(_ value: MCP.Value) -> JSON {
-        MCPValueJSONConversion.convert(value)
-    }
 }
 
 // MARK: - Supporting Types
@@ -183,35 +154,10 @@ private struct RegisteredTool {
         return Tool(
             name: name,
             description: description,
-            inputSchema: convertToMCPInputSchema(inputSchema)
+            inputSchema: JSONValue(inputSchema).mcpValue
         )
     }
-    
-    /// Convert the input schema to MCP format
-    private func convertToMCPInputSchema(_ schema: JSON) -> MCP.Value {
-        return convertJSONToMCPValue(schema)
-    }
-    
-    /// Convert EasyJSON to MCP.Value
-    private func convertJSONToMCPValue(_ json: JSON) -> MCP.Value {
-        switch json {
-        case .string(let string):
-            return .string(string)
-        case .integer(let int):
-            return .int(int)
-        case .double(let double):
-            return .double(double)
-        case .boolean(let bool):
-            return .bool(bool)
-        case .array(let array):
-            return .array(array.map { convertJSONToMCPValue($0) })
-        case .object(let object):
-            return .object(object.mapValues { convertJSONToMCPValue($0) })
-        }
-    }
 }
-
-
 
 public enum ToolRegistryError: LocalizedError {
     case toolNotFound(String)

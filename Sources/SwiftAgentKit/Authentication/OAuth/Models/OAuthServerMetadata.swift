@@ -68,6 +68,8 @@ public struct OAuthServerMetadata: Sendable, Codable {
     /// URL of the authorization server's introspection endpoint
     public let introspectionEndpoint: String?
     
+    /// Whether authorization responses always carry an `iss` parameter (RFC 9207)
+    public let authorizationResponseIssParameterSupported: Bool?
     
     enum CodingKeys: String, CodingKey {
         case issuer
@@ -89,6 +91,7 @@ public struct OAuthServerMetadata: Sendable, Codable {
         case softwareStatementFieldsSupported = "software_statement_fields_supported"
         case revocationEndpoint = "revocation_endpoint"
         case introspectionEndpoint = "introspection_endpoint"
+        case authorizationResponseIssParameterSupported = "authorization_response_iss_parameter_supported"
     }
     
     public init(
@@ -110,7 +113,8 @@ public struct OAuthServerMetadata: Sendable, Codable {
         registrationEndpointFieldsSupported: [String]? = nil,
         softwareStatementFieldsSupported: [String]? = nil,
         revocationEndpoint: String? = nil,
-        introspectionEndpoint: String? = nil
+        introspectionEndpoint: String? = nil,
+        authorizationResponseIssParameterSupported: Bool? = nil
     ) {
         self.issuer = issuer
         self.authorizationEndpoint = authorizationEndpoint
@@ -131,6 +135,7 @@ public struct OAuthServerMetadata: Sendable, Codable {
         self.softwareStatementFieldsSupported = softwareStatementFieldsSupported
         self.revocationEndpoint = revocationEndpoint
         self.introspectionEndpoint = introspectionEndpoint
+        self.authorizationResponseIssParameterSupported = authorizationResponseIssParameterSupported
     }
     
     public init(from decoder: Decoder) throws {
@@ -155,6 +160,7 @@ public struct OAuthServerMetadata: Sendable, Codable {
         self.softwareStatementFieldsSupported = try container.decodeIfPresent([String].self, forKey: .softwareStatementFieldsSupported)
         self.revocationEndpoint = try container.decodeIfPresent(String.self, forKey: .revocationEndpoint)
         self.introspectionEndpoint = try container.decodeIfPresent(String.self, forKey: .introspectionEndpoint)
+        self.authorizationResponseIssParameterSupported = try container.decodeIfPresent(Bool.self, forKey: .authorizationResponseIssParameterSupported)
     }
     
     public func encode(to encoder: Encoder) throws {
@@ -179,6 +185,7 @@ public struct OAuthServerMetadata: Sendable, Codable {
         try container.encodeIfPresent(softwareStatementFieldsSupported, forKey: .softwareStatementFieldsSupported)
         try container.encodeIfPresent(revocationEndpoint, forKey: .revocationEndpoint)
         try container.encodeIfPresent(introspectionEndpoint, forKey: .introspectionEndpoint)
+        try container.encodeIfPresent(authorizationResponseIssParameterSupported, forKey: .authorizationResponseIssParameterSupported)
     }
     
     /// Validate that the authorization server supports PKCE as required by MCP spec
@@ -502,10 +509,25 @@ public actor OAuthServerMetadataClient {
     
     /// Discover authorization server metadata with MCP-compliant priority ordering
     /// Implements the full MCP specification for authorization server metadata discovery
-    /// - Parameter issuerURL: The issuer URL (e.g., "https://auth.example.com")
+    ///
+    /// Metadata that names another issuer, or none, is not used (RFC 8414 §3.3): otherwise one server could pass as
+    /// another.
+    /// - Parameters:
+    ///   - issuerURL: The issuer URL (e.g., "https://auth.example.com")
+    ///   - acceptsAnyIssuer: For a server the app itself configured, whose metadata is used whatever issuer it names.
     /// - Returns: OAuth server metadata (from the first successful endpoint)
     /// - Throws: OAuthMetadataError if all discovery methods fail
-    public func discoverAuthorizationServerMetadata(issuerURL: URL) async throws -> OAuthServerMetadata {
+    public func discoverAuthorizationServerMetadata(
+        issuerURL: URL, acceptsAnyIssuer: Bool = false
+    ) async throws -> OAuthServerMetadata {
+        func checked(_ metadata: OAuthServerMetadata) throws -> OAuthServerMetadata {
+            guard acceptsAnyIssuer || Self.isSameIssuer(metadata.issuer ?? "", issuerURL.absoluteString) else {
+                throw OAuthMetadataError.invalidResponse(
+                    "metadata for \(issuerURL.absoluteString) names the issuer \(metadata.issuer ?? "(none)")")
+            }
+            return metadata
+        }
+
         logger.info(
             "Discovering authorization server metadata with MCP-compliant priority ordering",
             metadata: ["issuerURL": .string(issuerURL.absoluteString)]
@@ -527,7 +549,7 @@ public actor OAuthServerMetadataClient {
                 
                 if discoveryURL.path.contains("oauth-authorization-server") {
                     // OAuth 2.0 Authorization Server Metadata endpoint
-                    let metadata = try await fetchOAuthServerMetadata(from: discoveryURL)
+                    let metadata = try checked(try await fetchOAuthServerMetadata(from: discoveryURL))
                     logger.info(
                         "Successfully discovered authorization server metadata via OAuth 2.0",
                         metadata: ["url": .string(discoveryURL.absoluteString)]
@@ -535,12 +557,13 @@ public actor OAuthServerMetadataClient {
                     return metadata
                 } else if discoveryURL.path.contains("openid-configuration") {
                     // OpenID Connect Discovery endpoint
-                    let oidcMetadata = try await fetchOpenIDConnectProviderMetadata(from: discoveryURL)
+                    let metadata = try checked(
+                        try await fetchOpenIDConnectProviderMetadata(from: discoveryURL).oauthMetadata)
                     logger.info(
                         "Successfully discovered authorization server metadata via OpenID Connect",
                         metadata: ["url": .string(discoveryURL.absoluteString)]
                     )
-                    return oidcMetadata.oauthMetadata
+                    return metadata
                 }
                 
             } catch let error as OAuthMetadataError {
@@ -576,6 +599,16 @@ public actor OAuthServerMetadataClient {
         throw OAuthMetadataError.discoveryFailed("Failed to discover authorization server metadata using MCP-compliant discovery: \(errorMessage)")
     }
     
+    /// Character-for-character equality, except that an origin with and without its trailing slash is the same issuer.
+    /// Many servers add that slash when they serialize the URL.
+    static func isSameIssuer(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let (shorter, longer) = lhs.count < rhs.count ? (lhs, rhs) : (rhs, lhs)
+        guard longer == shorter + "/", let origin = URLComponents(string: shorter) else { return false }
+        return origin.scheme != nil && origin.host?.isEmpty == false && origin.path.isEmpty && origin.query == nil
+            && origin.fragment == nil && origin.user == nil
+    }
+
     /// Discover authorization server metadata from protected resource metadata
     /// - Parameter protectedResourceMetadata: The protected resource metadata containing authorization server info
     /// - Returns: OAuth server metadata from the authorization server

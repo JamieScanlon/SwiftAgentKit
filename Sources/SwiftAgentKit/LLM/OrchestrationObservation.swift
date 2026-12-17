@@ -124,6 +124,8 @@ public final class OrchestrationObservationCoordinator: @unchecked Sendable {
     private let agenticLoopStateHub: AgenticLoopStateHub
 
     private let lock = NSLock()
+    /// Held for a whole emission, so that a later generation never arrives first or has an older snapshot.
+    private let emissionLock = NSLock()
     private var generation: UInt64 = 0
     private var continuations: [UUID: AsyncStream<OrchestrationSnapshotEvent>.Continuation] = [:]
     private var subscriberCount = 0
@@ -178,6 +180,8 @@ public final class OrchestrationObservationCoordinator: @unchecked Sendable {
     }
 
     private func emitSnapshot() {
+        emissionLock.lock()
+        defer { emissionLock.unlock() }
         let snapshot = captureUnlocked()
         lock.lock()
         generation += 1
@@ -208,19 +212,21 @@ public final class OrchestrationObservationCoordinator: @unchecked Sendable {
         lock.unlock()
         guard !alreadyRunning else { return }
 
-        mergeTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runMergedObservers()
-        }
-    }
-
-    /// Subscribes to all observation streams **once** per merge task so `hub.publish` cannot be missed
-    /// before `AsyncStream` registration (see tests: resubscribe + rapid publish).
-    private func runMergedObservers() async {
+        // Subscribe here and not in the task: the task starts later, and a change made before that would be missed.
         let llmStream = llm.stateUpdates
         let agenticStream = agenticLoopStateHub.makeStream()
         let requestStream = (llm as? any LLMPerRequestStateSource).map { $0.requestStateUpdates }
+        mergeTask = Task { [weak self] in
+            await self?.runMergedObservers(
+                llmStream: llmStream, agenticStream: agenticStream, requestStream: requestStream)
+        }
+    }
 
+    private func runMergedObservers(
+        llmStream: AsyncStream<LLMRuntimeState>,
+        agenticStream: AsyncStream<(AgenticLoopID, AgenticLoopState)>,
+        requestStream: AsyncStream<(LLMRequestID, LLMRequestState)>?
+    ) async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await _ in llmStream {

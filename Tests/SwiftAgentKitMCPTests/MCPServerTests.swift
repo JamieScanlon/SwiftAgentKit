@@ -137,7 +137,7 @@ import MCP
         if case .resource(let resourceContent, _, _) = content[0] {
             #expect(resourceContent.uri == "file:///path/to/image.png")
             #expect(resourceContent.mimeType == "image/png")
-            #expect(resourceContent.text == "image.png")
+            #expect(resourceContent.body == .text("image.png"))
         } else {
             Issue.record("Expected resource content, got \(content[0])")
         }
@@ -166,7 +166,7 @@ import MCP
             #expect(resourceContent.uri == "file:///path/to/document.pdf")
             #expect(resourceContent.mimeType == "application/pdf")
             // When no name/text in JSON, we pass empty string to Resource.Content.text()
-            #expect(resourceContent.text == nil || resourceContent.text == "")
+            #expect(resourceContent.body == .text(""))
         } else {
             Issue.record("Expected resource content, got \(content[0])")
         }
@@ -195,7 +195,7 @@ import MCP
         
         #expect(content.count == 1)
         if case .image(let data, let mimeType, _, let _meta) = content[0] {
-            #expect(data == base64Data)
+            #expect(data == Data(base64Encoded: base64Data))
             #expect(mimeType == "image/png")
             #expect(_meta?["width"]?.stringValue == "512")
             #expect(_meta?["height"]?.stringValue == "512")
@@ -223,7 +223,7 @@ import MCP
         
         #expect(content.count == 1)
         if case .image(let data, let mimeType, _, let _meta) = content[0] {
-            #expect(data == base64Data)
+            #expect(data == Data(base64Encoded: base64Data))
             #expect(mimeType == "image/jpeg")
             #expect(_meta == nil)
         } else {
@@ -267,7 +267,7 @@ import MCP
         if case .resource(let resourceContent, _, _) = content[1] {
             #expect(resourceContent.uri == "file:///path/to/image.png")
             #expect(resourceContent.mimeType == "image/png")
-            #expect(resourceContent.text == "image.png")
+            #expect(resourceContent.body == .text("image.png"))
         } else {
             Issue.record("Expected resource content at index 1, got \(content[1])")
         }
@@ -319,14 +319,14 @@ import MCP
         if case .resource(let resourceContent, _, _) = content[1] {
             #expect(resourceContent.uri == "file:///path/to/file.pdf")
             #expect(resourceContent.mimeType == "application/pdf")
-            #expect(resourceContent.text == "document.pdf")
+            #expect(resourceContent.body == .text("document.pdf"))
         } else {
             Issue.record("Expected resource content at index 1")
         }
         
         // Verify image
         if case .image(let data, let mimeType, _, let _meta) = content[2] {
-            #expect(data == base64Data)
+            #expect(data == Data(base64Encoded: base64Data))
             #expect(mimeType == "image/png")
             #expect(_meta?["width"]?.stringValue == "256")
         } else {
@@ -447,7 +447,7 @@ import MCP
         [
           {
             "type": "image",
-            "data": "base64data"
+            "data": "aW1hZ2U="
           }
         ]
         """
@@ -501,7 +501,7 @@ import MCP
           },
           {
             "type": "image",
-            "data": "base64data",
+            "data": "aW1hZ2U=",
             "mimeType": "image/png"
           }
         ]
@@ -522,7 +522,7 @@ import MCP
         
         // Second should be image (resource was invalid and skipped)
         if case .image(let data, let mimeType, _, _) = content[1] {
-            #expect(data == "base64data")
+            #expect(data == Data("image".utf8))
             #expect(mimeType == "image/png")
         } else {
             Issue.record("Expected image content at index 1")

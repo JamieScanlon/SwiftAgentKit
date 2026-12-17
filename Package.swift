@@ -6,9 +6,9 @@ import PackageDescription
 let package = Package(
     name: "SwiftAgentKit",
     platforms: [
-        .macOS(.v13),
-        .iOS(.v16),
-        .visionOS(.v1)
+        .macOS(.v15),
+        .iOS(.v18),
+        .visionOS(.v2)
     ],
     products: [
         // Core library - always included
@@ -94,7 +94,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.0.0"),
         
         // MCP dependency (0.12+ Tool.Content uses text/image/audio annotations and _meta).
-        .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", from: "0.12.1"),
+        .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", from: "1.0.0"),
         
         // OpenAI dependency
         .package(url: "https://github.com/MacPaw/OpenAI.git", from: "0.4.5"),

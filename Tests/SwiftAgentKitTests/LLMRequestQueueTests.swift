@@ -85,6 +85,8 @@ private actor GatedState {
     var callCount: Int = 0
     var shouldWait: Bool = true
     private var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+    /// Calls released before they waited.
+    private var released: Set<Int> = []
 
     func recordCall() -> Int {
         callCount += 1
@@ -92,17 +94,21 @@ private actor GatedState {
         return callCount
     }
 
-    /// Suspends the caller until `release(ordinal:)` is called.
-    /// The continuation is stored synchronously (before suspension) so there is
-    /// no window where `release` could miss it.
+    /// Suspends the caller until `release(ordinal:)` is called. A call counts in `callCount` before it waits here, so
+    /// a test can release it first; then this returns at once.
     func waitOnGate(ordinal: Int) async {
+        guard shouldWait, released.remove(ordinal) == nil else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             gates[ordinal] = continuation
         }
     }
 
     func release(ordinal: Int) {
-        gates.removeValue(forKey: ordinal)?.resume()
+        if let gate = gates.removeValue(forKey: ordinal) {
+            gate.resume()
+        } else {
+            released.insert(ordinal)
+        }
     }
 
     func releaseAll() {

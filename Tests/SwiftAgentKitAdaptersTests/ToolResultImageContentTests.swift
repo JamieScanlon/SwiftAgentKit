@@ -14,36 +14,36 @@ private let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x
 /// `render` ([embedded image/jpeg resource blob]), and returns a connected `MCPClient` with tools listed.
 private func connectedImageServerClient() async throws -> (client: MCPClient, server: Server) {
     let server = Server(name: "image-server", version: "1.0", capabilities: .init(tools: .init()))
-    await server.withMethodHandler(ListTools.self) { _ in
+    await server.setHandler(for: ListTools.self) { _, _ in
         ListTools.Result(tools: [
             Tool(name: "screenshot", description: "Returns a screenshot", inputSchema: .object(["type": .string("object")])),
             Tool(name: "render", description: "Returns a rendered image resource", inputSchema: .object(["type": .string("object")]))
         ])
     }
-    await server.withMethodHandler(CallTool.self) { params in
+    await server.setHandler(for: CallTool.self) { params, _ in
         switch params.name {
         case "screenshot":
             return CallTool.Result(content: [
-                .text(text: "Captured screen", annotations: nil, _meta: nil),
+                .text("Captured screen"),
                 .image(
-                    data: pngBytes.base64EncodedString(),
+                    pngBytes,
                     mimeType: "image/png",
                     annotations: nil,
-                    _meta: Metadata(additionalFields: ["width": .int(1280), "height": .int(800)])
+                    meta: Metadata(fields: ["width": .int(1280), "height": .int(800)])
                 ),
-                .text(text: "1280x800", annotations: nil, _meta: nil)
+                .text("1280x800")
             ])
         case "render":
             return CallTool.Result(content: [
-                .resource(resource: .binary(jpegBytes, uri: "render://chart", mimeType: "image/jpeg")),
-                .resource(resource: .binary(Data([0x01, 0x02]), uri: "render://raw", mimeType: "application/octet-stream"))
+                .resource(.binary(jpegBytes, uri: "render://chart", mimeType: "image/jpeg")),
+                .resource(.binary(Data([0x01, 0x02]), uri: "render://raw", mimeType: "application/octet-stream"))
             ])
         default:
             return CallTool.Result(content: [], isError: true)
         }
     }
 
-    let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
+    let (clientTransport, serverTransport) = InMemoryTransport.makePair()
     try await server.start(transport: serverTransport)
     let client = MCPClient(name: "image-client", connectionTimeout: 5, toolCallTimeout: 5)
     try await client.connect(transport: clientTransport)
@@ -83,7 +83,7 @@ struct ToolResultImageContentTests {
         #expect(!result.content.contains(pngBytes.base64EncodedString()))
     }
 
-    @Test("MCP embedded image/* resource with a blob becomes an image part; other resources do not")
+    @Test("MCP embedded image/* resource with a blob becomes an image part; other resources are named")
     func testMCPEmbeddedImageResource() async throws {
         let (client, server) = try await connectedImageServerClient()
         defer { Task { await client.shutdown(); await server.stop() } }
@@ -95,7 +95,8 @@ struct ToolResultImageContentTests {
         #expect(result.images.count == 1)
         #expect(result.images.first?.data == jpegBytes)
         #expect(result.images.first?.mediaType == "image/jpeg")
-        #expect(result.content == "")
+        #expect(result.parts.count == 2)
+        #expect(result.content.contains("render://raw"))
     }
 
     @Test("MCPManager.toolCall yields a tool Message with one image carrying its media type")
@@ -126,7 +127,7 @@ struct ToolResultImageContentTests {
     @Test("MCPManager.llmResponses carries image-only results on an empty-content response")
     func testMCPManagerImageOnlyResponse() {
         let responses = MCPManager.llmResponses(
-            from: [.resource(resource: .binary(jpegBytes, uri: "render://chart", mimeType: "image/jpeg"))],
+            from: [.resource(.binary(jpegBytes, uri: "render://chart", mimeType: "image/jpeg"))],
             toolCallId: "call-img"
         )
         #expect(responses.count == 1)

@@ -10,7 +10,12 @@ import Logging
 import MCP
 import SwiftAgentKit
 
-/// Transport implementation for connecting to remote MCP servers over HTTP/HTTPS
+/// Streamable HTTP to a remote MCP server, over the MCP SDK's transport, which handles sessions, streams and resumption.
+///
+/// This layer adds authentication and decides what may be sent again. Only requests that read are: `initialize`,
+/// `server/discover`, `ping`, the `list` methods and `resources/read` are repeated after a 5xx, a network error, or a
+/// 401 answered with new credentials. A `tools/call` is sent once. When it may have run without an answer it fails
+/// with ``MCPCallError/outcomeUnknown(reason:)``, and after a 401 with ``MCPCallError/authenticationRefreshed``.
 public actor RemoteTransport: Transport {
     
     public enum RemoteTransportError: LocalizedError {
@@ -53,23 +58,43 @@ public actor RemoteTransport: Transport {
     private let serverURL: URL
     private let authProvider: (any AuthenticationProvider)?
     private let urlSession: URLSession
-    private let connectionTimeout: TimeInterval
+    private let hasCustomSession: Bool
     private let requestTimeout: TimeInterval
     private let maxRetries: Int
     
-    private var isConnected = false
+    private var inner: HTTPClientTransport?
+    private var pump: Task<Void, Never>?
     private var messageStream: AsyncThrowingStream<Data, Swift.Error>?
     private var messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation?
-    private var backgroundTask: Task<Void, Never>?
+    private var credentials = RemoteCredentials()
+    /// Whether the server accepted a request on this connection.
+    private var hasSucceeded = false
+    /// The last `initialize` sent, to ask for its HTTP status again when the server refused it.
+    private var lastInitialize: Data?
+    /// The HTTP status of the last request that failed with one.
+    private(set) var lastFailureStatus: Int?
+
+    /// Requests that only read, or that are safe to repeat.
+    static let resendableMethods: Set<String> = [
+        Initialize.name, DiscoverServer.name, Ping.name, ListTools.name, ListResources.name,
+        ListResourceTemplates.name, ReadResource.name, ListPrompts.name, InitializedNotification.name,
+        OpenSubscriptionStream.name,
+    ]
+
+    /// How long a `tools/call` may stay silent on the wire. The caller's own timeout ends it long before.
+    private static let toolCallIdleTimeout: TimeInterval = 24 * 60 * 60
     
     /// Initialize remote transport
     /// - Parameters:
     ///   - serverURL: URL of the remote MCP server
     ///   - authProvider: Authentication provider (optional)
-    ///   - connectionTimeout: Connection timeout in seconds (default: 30)
-    ///   - requestTimeout: Individual request timeout in seconds (default: 60)
-    ///   - maxRetries: Maximum number of retry attempts (default: 3)
-    ///   - urlSession: Custom URLSession (optional)
+    ///   - connectionTimeout: Kept for source compatibility. ``MCPClient`` bounds the connection as a whole.
+    ///   - requestTimeout: How long a request may wait without receiving anything, in seconds (default: 60). A
+    ///     `tools/call` isn't bound by it; its caller's timeout is.
+    ///   - maxRetries: Maximum number of retry attempts for requests that are safe to repeat (default: 3)
+    ///   - urlSession: A session whose configuration the transport uses (optional). It must not have a delegate:
+    ///     requests run on other sessions, so a delegate that pins certificates would not be asked, and
+    ///     ``connect()`` fails rather than skip it.
     public init(
         serverURL: URL,
         authProvider: (any AuthenticationProvider)? = nil,
@@ -81,9 +106,8 @@ public actor RemoteTransport: Transport {
     ) {
         self.serverURL = serverURL
         self.authProvider = authProvider
-        self.connectionTimeout = connectionTimeout
         self.requestTimeout = requestTimeout
-        self.maxRetries = maxRetries
+        self.maxRetries = max(0, maxRetries)
         self.logger = logger ?? SwiftAgentKitLogging.logger(
             for: .mcp("RemoteTransport"),
             metadata: SwiftAgentKitLogging.metadata(
@@ -94,414 +118,346 @@ public actor RemoteTransport: Transport {
                 ("maxRetries", .stringConvertible(maxRetries))
             )
         )
-        
-        // Configure URLSession with timeouts
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = requestTimeout
-        config.timeoutIntervalForResource = connectionTimeout
-        config.httpAdditionalHeaders = [
-            "User-Agent": "SwiftAgentKit-MCP/1.0"
-        ]
-        self.urlSession = urlSession ?? URLSession(configuration: config)
+        self.hasCustomSession = urlSession != nil
+        if let urlSession {
+            self.urlSession = urlSession
+        } else {
+            let config = HTTPClientTransport.defaultConfiguration
+            config.timeoutIntervalForRequest = requestTimeout
+            config.httpAdditionalHeaders = ["User-Agent": "SwiftAgentKit-MCP/1.0"]
+            self.urlSession = URLSession(configuration: config)
+        }
     }
     
-    /// Establishes connection with the remote server
+    /// Opens the transport. The first request, not this, reaches the server.
     public func connect() async throws {
-        guard !isConnected else { 
+        guard inner == nil else {
             logger.debug("Already connected to remote MCP server")
-            return 
+            return
         }
-        
-        logger.info(
-            "Connecting to remote MCP server",
-            metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-        )
-        
-        // Test connection with a health check or initial handshake
-        try await testConnection()
-        
-        // Set up message stream for bidirectional communication
-        var continuation: AsyncThrowingStream<Data, Swift.Error>.Continuation!
-        let stream = AsyncThrowingStream<Data, Swift.Error> { continuation = $0 }
-        self.messageStream = stream
-        self.messageContinuation = continuation
-        
-        // Start background task for handling server-initiated messages (if applicable)
-        self.backgroundTask = Task {
-            await handleBackgroundCommunication()
+        guard let scheme = serverURL.scheme?.lowercased(), ["http", "https"].contains(scheme), serverURL.host != nil else {
+            throw RemoteTransportError.invalidURL(serverURL.absoluteString)
         }
-        
-        isConnected = true
-        logger.info(
-            "Successfully connected to remote MCP server",
-            metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-        )
+        if hasCustomSession, urlSession.delegate != nil {
+            throw RemoteTransportError.connectionFailed(
+                "The URLSession has a delegate, which MCP requests would not go through. Pass a session without one")
+        }
+
+        let transport = HTTPClientTransport(
+            endpoint: serverURL,
+            configuration: urlSession.configuration,
+            requestModifier: { [weak self] request in try await self?.prepare(&request) },
+            logger: logger)
+        try await transport.connect()
+        let (stream, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
+        messageStream = stream
+        messageContinuation = continuation
+        inner = transport
+        hasSucceeded = false
+        lastFailureStatus = nil
+        let incoming = await transport.receive()
+        pump = Task {
+            do {
+                for try await message in incoming { continuation.yield(message) }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
     }
     
     /// Disconnects from the remote server
     public func disconnect() async {
-        guard isConnected else { 
+        guard let transport = inner else {
             logger.debug("Already disconnected from remote MCP server")
-            return 
+            return
         }
-        
-        logger.info(
-            "Disconnecting from remote MCP server",
-            metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-        )
-        
-        isConnected = false
+        inner = nil
+        await transport.disconnect()
         messageContinuation?.finish()
-        backgroundTask?.cancel()
-        backgroundTask = nil
-        
-        // Clean up authentication if needed
-        await authProvider?.cleanup()
-        
+        pump?.cancel()
+        pump = nil
+        // A connection that never worked leaves the caller's credentials alone, so it can try again with them.
+        if hasSucceeded { await authProvider?.cleanup() }
         logger.info(
             "Disconnected from remote MCP server",
             metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
         )
     }
     
-    /// Sends data to the remote server
-    public func send(_ data: Data) async throws {
-        guard isConnected else {
-            throw RemoteTransportError.notConnected
-        }
-        
-        logger.debug("Sending \(data.count) bytes to remote MCP server")
-        
-        // Create HTTP request
-        var request = URLRequest(url: serverURL)
-        request.httpMethod = "POST"
-        request.httpBody = data
-        
-        // Set proper headers for MCP over HTTP
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        
-        // Add authentication headers if available
-        if let authProvider = authProvider {
+    /// Sends a message, and again when it is safe to repeat and the failure may pass.
+    public func send(_ data: Data, options: TransportSendOptions) async throws {
+        let envelope = try? JSONDecoder().decode(MessageEnvelope.self, from: data)
+        let method = envelope?.method
+        if method == Initialize.name { lastInitialize = data }
+        if method == Initialize.name || method == DiscoverServer.name { lastFailureStatus = nil }
+        let mayResend = method.map(Self.resendableMethods.contains) ?? false
+        var retries = 0
+        while true {
+            guard let inner else { throw RemoteTransportError.notConnected }
+            let failure: any Swift.Error
             do {
-                let authHeaders = try await authProvider.authenticationHeaders()
-                for (key, value) in authHeaders {
-                    request.setValue(value, forHTTPHeaderField: key)
-                }
-                logger.debug("Added authentication headers")
-            } catch let oauthFlowError as OAuthManualFlowRequired {
-                logger.info(
-                    "OAuth manual flow required",
-                    metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-                )
-                throw oauthFlowError
-            } catch {
-                logger.error(
-                    "Failed to get authentication headers",
-                    metadata: SwiftAgentKitLogging.metadata(
-                        ("serverURL", .string(serverURL.absoluteString)),
-                        ("error", .string(String(describing: error)))
-                    )
-                )
-                throw RemoteTransportError.authenticationFailed(error.localizedDescription)
-            }
-        }
-        
-        // Send request with retry logic for authentication
-        let response = try await sendRequestWithAuthRetry(request)
-        
-        // Handle response - for MCP, we expect JSON-RPC responses
-        if let responseData = response.data, !responseData.isEmpty {
-            logger.debug("Received \(responseData.count) bytes response")
-            
-            // Check if this is a Server-Sent Events (SSE) response
-            var processedData = responseData
-            if let httpResponse = response.response as? HTTPURLResponse,
-               let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type"),
-               contentType.contains("text/event-stream") {
-                
-                logger.debug("Detected SSE response, attempting to unwrap JSON")
-                
-                if let responseString = String(data: responseData, encoding: .utf8),
-                   let unwrappedJSONData = extractJSONFromSSE(responseString) {
-                    processedData = unwrappedJSONData
-                    logger.debug("Successfully unwrapped JSON from SSE response")
+                if method == DiscoverServer.name {
+                    try await discover(data, envelope: envelope, options: options)
                 } else {
-                    logger.warning(
-                        "Failed to extract JSON from SSE response; using raw data",
-                        metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-                    )
+                    try await inner.send(data, options: options)
+                }
+                hasSucceeded = true
+                return
+            } catch {
+                failure = Self.unwrapped(error)
+            }
+            try Task.checkCancellation()
+
+            if let status = failure as? HTTPStatusError {
+                lastFailureStatus = status.statusCode
+                if status.statusCode == 401 || status.statusCode == 403 {
+                    let refused = RemoteTransportError.serverError(
+                        status.statusCode, "The server didn't accept the request's credentials")
+                    if authProvider != nil, mayResend, retries >= maxRetries { throw refused }
+                    try await refreshCredentials(after: status)
+                    if method == CallTool.name { throw MCPCallError.authenticationRefreshed }
+                    guard mayResend else { throw refused }
+                    retries += 1
+                    continue
                 }
             }
-            
-            // Validate that it's a proper JSON-RPC response
-            if JSONRPCMessageValidator.isValidMessage(processedData) {
-                messageContinuation?.yield(processedData)
-            } else {
-                logger.warning(
-                    "Received non-JSON-RPC response from server",
-                    metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString)))
-                )
-                // Still yield it in case it's a valid response in a different format
-                messageContinuation?.yield(processedData)
+            guard mayResend, retries < maxRetries, Self.isTransient(failure) else {
+                throw Self.reported(failure, method: method)
             }
+            retries += 1
+            // 1s, 2s, 4s, ... after a server error; 1s after a network error.
+            let delay = failure is HTTPStatusError ? pow(2.0, Double(retries - 1)) : 1.0
+            logger.warning(
+                "Request failed, retrying",
+                metadata: SwiftAgentKitLogging.metadata(
+                    ("method", .string(method ?? "")),
+                    ("attempt", .stringConvertible(retries)),
+                    ("maxRetries", .stringConvertible(maxRetries)),
+                    ("error", .string(String(describing: failure)))
+                )
+            )
+            try await Task.sleep(for: .seconds(delay))
         }
     }
     
     /// Receives data from the remote server
     public func receive() -> AsyncThrowingStream<Data, Swift.Error> {
-        guard let messageStream = messageStream else {
-            return AsyncThrowingStream { continuation in
-                continuation.finish(throwing: RemoteTransportError.notConnected)
-            }
+        guard let messageStream else {
+            return AsyncThrowingStream { $0.finish(throwing: RemoteTransportError.notConnected) }
         }
         return messageStream
     }
-    
-    // MARK: - Private Methods
-    
-    private func testConnection() async throws {
-        logger.debug("Testing connection to remote MCP server")
-        
-        // Simple connectivity test - just verify the server is reachable and responds to HTTP
-        var request = URLRequest(url: serverURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        
-        
-        // Send a minimal request body (empty JSON object is valid)
-        request.httpBody = "{}".data(using: .utf8)
-        
+
+    public func didNegotiate(protocolVersion version: String) async {
+        await inner?.didNegotiate(protocolVersion: version)
+    }
+
+    @discardableResult
+    public func abandonRequest(_ id: ID) async -> Bool {
+        await inner?.abandonRequest(id) ?? false
+    }
+
+    public func authorizationEnd(of id: ID) async -> ContinuousClock.Instant? {
+        await inner?.authorizationEnd(of: id)
+    }
+
+    public func authorizationDuration(of id: ID, since start: ContinuousClock.Instant) async -> Duration? {
+        await inner?.authorizationDuration(of: id, since: start)
+    }
+
+    // MARK: - Errors
+
+    private static func unwrapped(_ error: any Swift.Error) -> any Swift.Error {
+        if case .transportError(let underlying)? = error as? MCPError { return unwrapped(underlying) }
+        return error
+    }
+
+    private static func isTransient(_ error: any Swift.Error) -> Bool {
+        if let status = error as? HTTPStatusError { return (500...599).contains(status.statusCode) }
+        if case .serverError(let status, _)? = error as? RemoteTransportError { return (500...599).contains(status) }
+        return (error as? URLError).map { $0.code != .cancelled && !isPermanent($0.code) } ?? false
+    }
+
+    private static func isPermanent(_ code: URLError.Code) -> Bool {
+        [.badURL, .unsupportedURL, .appTransportSecurityRequiresSecureConnection, .serverCertificateUntrusted,
+         .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid].contains(code)
+    }
+
+    /// Failures that happen before a request reaches the server.
+    private static func wasNeverSent(_ code: URLError.Code) -> Bool {
+        isPermanent(code) || [
+            .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet, .secureConnectionFailed,
+            .clientCertificateRejected, .clientCertificateRequired, .dataNotAllowed, .internationalRoamingOff,
+            .callIsActive,
+        ].contains(code)
+    }
+
+    private static func reported(_ error: any Swift.Error, method: String?) -> any Swift.Error {
+        let isToolCall = method == CallTool.name
+        switch error {
+        case let status as HTTPStatusError:
+            // A gateway lost the server's answer; the server may have run the call.
+            if isToolCall, [502, 504].contains(status.statusCode) {
+                return MCPCallError.outcomeUnknown(reason: "HTTP \(status.statusCode)")
+            }
+            return RemoteTransportError.serverError(status.statusCode, status.errorDescription ?? "")
+        case let error as URLError:
+            if isToolCall, !wasNeverSent(error.code) {
+                return MCPCallError.outcomeUnknown(reason: error.localizedDescription)
+            }
+            return RemoteTransportError.networkError(error)
+        default:
+            return error
+        }
+    }
+
+    // MARK: - Credentials
+
+    /// Adds the credentials to a request, whichever of the SDK's requests it is.
+    private func prepare(_ request: inout URLRequest) async throws {
+        if let body = request.httpBody, (try? JSONDecoder().decode(MessageEnvelope.self, from: body))?.method == CallTool.name {
+            request.timeoutInterval = Self.toolCallIdleTimeout
+        }
+        guard let authProvider else { return }
         do {
-            let (data, response) = try await urlSession.data(for: request)
-            
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw RemoteTransportError.invalidResponse("Non-HTTP response received")
-            }
-            
-            logger.debug("Connection test completed with status: \(httpResponse.statusCode)")
-            
-            // For connection testing purposes, we just need to verify the server responds
-            // 401 responses indicate the server is reachable but requires authentication
-            // This is fine for a connection test - the actual protocol negotiation happens elsewhere
-            if httpResponse.statusCode == 401 {
-                logger.debug("Server requires authentication (401) - connection test successful")
-                return
-            }
-            
-            // Other non-success codes indicate connection issues
-            if !(200...299).contains(httpResponse.statusCode) && httpResponse.statusCode != 401 {
-                let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
-                throw RemoteTransportError.serverError(httpResponse.statusCode, "Server responded with error: \(errorMessage)")
-            }
-            
-            logger.debug("Connection test successful")
+            let headers = credentials.headers(try await authProvider.authenticationHeaders())
+            for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        } catch let error as OAuthManualFlowRequired {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             logger.error(
-                "Connection test failed",
-                metadata: SwiftAgentKitLogging.metadata(
-                    ("serverURL", .string(serverURL.absoluteString)),
-                    ("error", .string(String(describing: error)))
-                )
-            )
-            if let transportError = error as? RemoteTransportError {
-                throw transportError
-            } else {
-                throw RemoteTransportError.networkError(error)
-            }
+                "Failed to get authentication headers",
+                metadata: SwiftAgentKitLogging.metadata(("error", .string(String(describing: error)))))
+            throw RemoteTransportError.authenticationFailed(error.localizedDescription)
         }
     }
-    
-    private func sendRequestWithAuthRetry(_ request: URLRequest) async throws -> (data: Data?, response: URLResponse) {
-        var currentRequest = request
-        var retryCount = 0
-        
-        while retryCount <= maxRetries {
-            do {
-                let (data, response) = try await urlSession.data(for: currentRequest)
-                
-                guard let httpResponse = response as? HTTPURLResponse else {
-                    throw RemoteTransportError.invalidResponse("Non-HTTP response received")
-                }
-                
-                // Check for authentication challenges
-                if httpResponse.statusCode == 401 && retryCount < maxRetries {
-                    logger.info(
-                        "Received authentication challenge (401), attempting to refresh credentials",
-                        metadata: SwiftAgentKitLogging.metadata(
-                            ("serverURL", .string(self.serverURL.absoluteString)),
-                            ("attempt", .stringConvertible(retryCount + 1)),
-                            ("maxRetries", .stringConvertible(self.maxRetries))
-                        )
-                    )
-                    
-                    if let authProvider = authProvider {
-                        let challenge = AuthenticationChallenge(
-                            statusCode: httpResponse.statusCode,
-                            headers: httpResponse.allHeaderFields as? [String: String] ?? [:],
-                            body: data,
-                            serverInfo: serverURL.absoluteString
-                        )
-                        
-                        do {
-                            let newAuthHeaders = try await authProvider.handleAuthenticationChallenge(challenge)
-                            
-                            // Update request with new auth headers
-                            for (key, value) in newAuthHeaders {
-                                currentRequest.setValue(value, forHTTPHeaderField: key)
-                            }
-                            
-                            retryCount += 1
-                            logger.debug("Updated authentication headers, retrying request")
-                            continue // Retry with new credentials
-                        } catch let oauthFlowError as OAuthManualFlowRequired {
-                            logger.info(
-                                "OAuth manual flow required",
-                                metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(self.serverURL.absoluteString)))
-                            )
-                            // Re-throw the OAuth manual flow required error to preserve all metadata
-                            throw oauthFlowError
-                        } catch {
-                            logger.error(
-                                "Failed to handle authentication challenge",
-                                metadata: SwiftAgentKitLogging.metadata(
-                                    ("serverURL", .string(self.serverURL.absoluteString)),
-                                    ("error", .string(String(describing: error)))
-                                )
-                            )
-                            throw RemoteTransportError.authenticationFailed("Authentication refresh failed: \(error.localizedDescription)")
-                        }
-                    } else {
-                        // No authentication provider available - this might be a discovery opportunity
-                        logger.warning(
-                            "No authentication provider available for 401 challenge",
-                            metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(self.serverURL.absoluteString)))
-                        )
-                        
-                        // Check if the response contains WWW-Authenticate header with OAuth challenge
-                        // Note: HTTP headers are case-insensitive, but dictionary lookup is case-sensitive
-                        let wwwAuthenticate = httpResponse.allHeaderFields["WWW-Authenticate"] as? String ??
-                                            httpResponse.allHeaderFields["Www-Authenticate"] as? String ??
-                                            httpResponse.allHeaderFields["www-authenticate"] as? String
-                        
-                        if let wwwAuthenticate = wwwAuthenticate {
-                            logger.debug("Found WWW-Authenticate header: \(wwwAuthenticate)")
-                            
-                            if wwwAuthenticate.lowercased().contains("bearer") || wwwAuthenticate.lowercased().contains("oauth") {
-                                logger.info(
-                                    "Detected OAuth challenge in WWW-Authenticate header",
-                                    metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(self.serverURL.absoluteString)))
-                                )
-                                
-                                // Check for resource_metadata which indicates MCP OAuth discovery opportunity
-                                if let resourceMetadataURL = extractResourceMetadataURL(from: wwwAuthenticate) {
-                                    logger.info(
-                                        "Detected MCP OAuth discovery opportunity",
-                                        metadata: SwiftAgentKitLogging.metadata(
-                                            ("serverURL", .string(self.serverURL.absoluteString)),
-                                            ("resourceMetadataURL", .string(resourceMetadataURL))
-                                        )
-                                    )
-                                    throw RemoteTransportError.oauthDiscoveryRequired(resourceMetadataURL: resourceMetadataURL)
-                                } else {
-                                    logger.debug("No resource_metadata found in WWW-Authenticate header")
-                                    throw RemoteTransportError.authenticationFailed("OAuth authentication required but no OAuth provider configured. Consider using OAuthDiscoveryAuthProvider.")
-                                }
-                            } else {
-                                logger.debug("WWW-Authenticate header does not contain bearer/oauth scheme")
-                            }
-                        } else {
-                            logger.debug("No WWW-Authenticate header found in 401 response")
-                        }
-                        
-                        throw RemoteTransportError.authenticationFailed("No authentication provider available for 401 challenge")
-                    }
-                }
-                
-                // Check for other client error status codes (4xx)
-                if (400...499).contains(httpResponse.statusCode) && httpResponse.statusCode != 401 {
-                    let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown client error"
-                    throw RemoteTransportError.serverError(httpResponse.statusCode, errorMessage)
-                }
-                
-                // Check for server error status codes (5xx) - these might be retryable
-                if (500...599).contains(httpResponse.statusCode) {
-                    let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown server error"
-                    
-                    if retryCount < maxRetries {
-                        logger.warning(
-                            "Server error, retrying",
-                            metadata: SwiftAgentKitLogging.metadata(
-                                ("serverURL", .string(self.serverURL.absoluteString)),
-                                ("status", .stringConvertible(httpResponse.statusCode)),
-                                ("attempt", .stringConvertible(retryCount + 1)),
-                                ("maxRetries", .stringConvertible(self.maxRetries)),
-                                ("message", .string(errorMessage))
-                            )
-                        )
-                        retryCount += 1
-                        
-                        // Exponential backoff for server errors
-                        let backoffDelay = pow(2.0, Double(retryCount)) * 0.5 // 0.5s, 1s, 2s, 4s...
-                        try await Task.sleep(for: .seconds(backoffDelay))
-                        continue
-                    } else {
-                        throw RemoteTransportError.serverError(httpResponse.statusCode, errorMessage)
-                    }
-                }
-                
-                // Success case (2xx) or 3xx redirects (URLSession handles these automatically)
-                if !(200...399).contains(httpResponse.statusCode) {
-                    let errorMessage = String(data: data, encoding: .utf8) ?? "Unexpected status code"
-                    throw RemoteTransportError.serverError(httpResponse.statusCode, errorMessage)
-                }
-                
-                return (data, response)
-                
-            } catch let error as RemoteTransportError {
-                throw error
-            } catch {
-                if retryCount < maxRetries {
-                    retryCount += 1
-                    logger.warning(
-                        "Request failed, retrying",
-                        metadata: SwiftAgentKitLogging.metadata(
-                            ("serverURL", .string(self.serverURL.absoluteString)),
-                            ("attempt", .stringConvertible(retryCount)),
-                            ("maxRetries", .stringConvertible(self.maxRetries)),
-                            ("error", .string(String(describing: error)))
-                        )
-                    )
-                    
-                    // Brief delay before retry for network errors
-                    try await Task.sleep(for: .seconds(1.0))
+
+    /// Answers a 401 or 403 with new credentials, or throws the error that says what the host has to do.
+    private func refreshCredentials(after status: HTTPStatusError) async throws {
+        let challenge = status.value(forHeader: "WWW-Authenticate")
+        guard let authProvider else {
+            if let challenge, let metadataURL = extractResourceMetadataURL(from: challenge),
+                challenge.lowercased().contains("bearer") || challenge.lowercased().contains("oauth")
+            {
+                throw RemoteTransportError.oauthDiscoveryRequired(resourceMetadataURL: metadataURL)
+            }
+            if status.statusCode == 403 { throw RemoteTransportError.serverError(403, status.errorDescription ?? "") }
+            if let challenge, challenge.lowercased().contains("bearer") || challenge.lowercased().contains("oauth") {
+                throw RemoteTransportError.authenticationFailed(
+                    "OAuth authentication required but no OAuth provider configured. Consider using OAuthDiscoveryAuthProvider.")
+            }
+            throw RemoteTransportError.authenticationFailed("No authentication provider available for 401 challenge")
+        }
+        // Without a challenge a 403 is a refusal that new credentials won't change.
+        if status.statusCode == 403, challenge == nil {
+            throw RemoteTransportError.serverError(403, status.errorDescription ?? "")
+        }
+        do {
+            let headers = try await authProvider.handleAuthenticationChallenge(
+                AuthenticationChallenge(
+                    statusCode: status.statusCode, headers: status.headers, body: nil,
+                    serverInfo: serverURL.absoluteString))
+            credentials.replaceRejected(with: headers)
+        } catch let error as OAuthManualFlowRequired {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw RemoteTransportError.authenticationFailed("Authentication refresh failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Handshake requests
+
+    /// Sends `server/discover` itself rather than through the SDK's transport, which keeps the body of an error
+    /// response only when its id matches. Era detection needs the status and the body in every case.
+    private func discover(_ data: Data, envelope: MessageEnvelope?, options: TransportSendOptions) async throws {
+        var request = handshakeRequest(data, headers: options.headers)
+        if let version = envelope?.params?.meta?.protocolVersion {
+            request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
+        }
+        try await prepare(&request)
+        let (reply, response) = try await exchange(request)
+        guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 401 || response.statusCode == 403 {
+                throw HTTPStatusError(statusCode: response.statusCode, headers: Self.headers(of: response))
+            }
+            lastFailureStatus = response.statusCode
+            throw RemoteTransportError.serverError(response.statusCode, String(decoding: reply, as: UTF8.self))
+        }
+        guard var message = try? JSONDecoder().decode([String: JSONValue].self, from: reply),
+            message["result"] != nil || message["error"] != nil
+        else { throw RemoteTransportError.invalidResponse("The server/discover reply is not a JSON-RPC response") }
+        // A server that couldn't read the request answers it with a null id.
+        message["id"] = envelope?.id
+        messageContinuation?.yield(try JSONEncoder().encode(message))
+    }
+
+    /// The HTTP status the server refuses `initialize` with. The SDK delivers a JSON-RPC refusal without it, so this
+    /// sends `initialize` again; it only reads.
+    func refusedHandshakeStatus() async -> Int? {
+        guard inner != nil, let lastInitialize else { return nil }
+        self.lastInitialize = nil
+        var request = handshakeRequest(lastInitialize, headers: [:])
+        guard (try? await prepare(&request)) != nil, let (_, response) = try? await exchange(request) else { return nil }
+        return response.statusCode
+    }
+
+    private func handshakeRequest(_ body: Data, headers: [String: String]) -> URLRequest {
+        var request = URLRequest(url: serverURL)
+        request.httpMethod = "POST"
+        request.httpBody = body
+        request.timeoutInterval = requestTimeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        return request
+    }
+
+    /// Sends a request and reads the JSON body, or the first JSON-RPC response on an event stream. The stream isn't
+    /// read to its end, which a server may never reach.
+    private func exchange(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (bytes, response) = try await urlSession.bytes(for: request, delegate: CredentialStrippingRedirects())
+        defer { bytes.task.cancel() }
+        guard let response = response as? HTTPURLResponse else {
+            throw RemoteTransportError.invalidResponse("Non-HTTP response received")
+        }
+        let limit = 4 << 20
+        if response.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("text/event-stream") == true {
+            var event = ""
+            var size = 0
+            for try await line in bytes.lines {
+                size += line.utf8.count
+                guard size <= limit else { break }
+                guard line.hasPrefix("data:") else {
+                    event = ""
                     continue
-                } else {
-                    throw RemoteTransportError.networkError(error)
+                }
+                event += line + "\n"
+                if let message = extractJSONFromSSE(event),
+                    let object = try? JSONDecoder().decode([String: JSONValue].self, from: message)
+                {
+                    if object["method"] == nil { return (message, response) }
+                    event = ""
                 }
             }
+            throw RemoteTransportError.invalidResponse("The event stream ended without a response")
         }
-        
-        throw RemoteTransportError.connectionFailed("Max retries (\(maxRetries)) exceeded")
+        var body = Data()
+        for try await byte in bytes {
+            body.append(byte)
+            guard body.count <= limit else { throw RemoteTransportError.invalidResponse("The response is too large") }
+        }
+        return (body, response)
     }
-    
-    private func handleBackgroundCommunication() async {
-        // For HTTP-based MCP, this might handle server-sent events or WebSocket upgrades
-        // For now, we'll keep it simple as most MCP over HTTP is request-response
-        logger.debug("Background communication handler started")
-        
-        while !Task.isCancelled && isConnected {
-            // In a full implementation, this might:
-            // 1. Handle server-sent events if the MCP server supports them
-            // 2. Manage WebSocket connections for bidirectional communication
-            // 3. Handle keep-alive pings
-            
-            // For now, just sleep and check for cancellation
-            try? await Task.sleep(for: .seconds(30))
+
+    private static func headers(of response: HTTPURLResponse) -> [String: String] {
+        response.allHeaderFields.reduce(into: [:]) { headers, field in
+            if let name = field.key as? String, let value = field.value as? String { headers[name] = value }
         }
-        
-        logger.debug("Background communication handler stopped")
     }
     
     /// Extracts JSON data from Server-Sent Events format
@@ -552,15 +508,70 @@ public actor RemoteTransport: Transport {
         // Look for resource_metadata="url" pattern
         let pattern = #"resource_metadata="([^"]+)""#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
-              let match = regex.firstMatch(in: wwwAuthenticate, options: [], range: NSRange(location: 0, length: wwwAuthenticate.count)),
-              match.numberOfRanges > 1 else {
+              let match = regex.firstMatch(in: wwwAuthenticate, options: [], range: NSRange(wwwAuthenticate.startIndex..., in: wwwAuthenticate)),
+              let range = Range(match.range(at: 1), in: wwwAuthenticate) else {
             return nil
         }
-        
-        let range = match.range(at: 1)
-        let startIndex = wwwAuthenticate.index(wwwAuthenticate.startIndex, offsetBy: range.location)
-        let endIndex = wwwAuthenticate.index(startIndex, offsetBy: range.length)
-        return String(wwwAuthenticate[startIndex..<endIndex])
+        return String(wwwAuthenticate[range])
     }
     
+}
+
+/// The parts of a JSON-RPC message the transport's rules depend on.
+private struct MessageEnvelope: Decodable {
+    struct Params: Decodable {
+        struct Meta: Decodable {
+            var protocolVersion: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case protocolVersion = "io.modelcontextprotocol/protocolVersion"
+            }
+        }
+
+        var meta: Meta?
+
+        private enum CodingKeys: String, CodingKey {
+            case meta = "_meta"
+        }
+    }
+
+    var id: JSONValue?
+    var method: String?
+    var params: Params?
+}
+
+/// Which credentials to send: the provider's, or the ones it returned for a challenge as long as it still offers the
+/// ones the server rejected.
+private struct RemoteCredentials {
+    private var offered: [String: String] = [:]
+    private var rejected: [String: String]?
+    private var replacement: [String: String] = [:]
+
+    mutating func headers(_ headers: [String: String]) -> [String: String] {
+        offered = headers
+        guard headers == rejected else { return headers }
+        return headers.merging(replacement) { _, new in new }
+    }
+
+    mutating func replaceRejected(with headers: [String: String]) {
+        rejected = offered
+        replacement = headers
+    }
+}
+
+/// Follows redirects, but keeps a request's headers from another origin. They can hold credentials.
+private final class CredentialStrippingRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? {
+        func origin(_ url: URL?) -> String { "\(url?.scheme ?? "")://\(url?.host ?? ""):\(url?.port ?? -1)" }
+        guard origin(request.url) != origin(task.originalRequest?.url) else { return request }
+        var request = request
+        let kept: Set<String> = ["accept", "content-type", "mcp-protocol-version", "mcp-method"]
+        for name in (request.allHTTPHeaderFields ?? [:]).keys where !kept.contains(name.lowercased()) {
+            request.setValue(nil, forHTTPHeaderField: name)
+        }
+        return request
+    }
 }

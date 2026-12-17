@@ -23,6 +23,8 @@ public struct MCPConfig: Codable, Sendable {
         public let toolCallTimeout: TimeInterval?
         /// Optional working directory for the stdio subprocess when that path exists.
         public let cwd: String?
+        /// Which protocol era to speak: `auto` (the default) detects it. The configuration key is `protocol`.
+        public let protocolPin: MCPProtocolPin
 
         public init(
             name: String,
@@ -31,7 +33,8 @@ public struct MCPConfig: Codable, Sendable {
             environment: JSON,
             useShell: Bool = false,
             toolCallTimeout: TimeInterval? = nil,
-            cwd: String? = nil
+            cwd: String? = nil,
+            protocolPin: MCPProtocolPin = .auto
         ) {
             self.name = name
             self.command = command
@@ -40,10 +43,12 @@ public struct MCPConfig: Codable, Sendable {
             self.useShell = useShell
             self.toolCallTimeout = toolCallTimeout
             self.cwd = cwd
+            self.protocolPin = protocolPin
         }
 
         enum CodingKeys: String, CodingKey {
             case name, command, arguments, environment, useShell, toolCallTimeout, cwd
+            case protocolPin = "protocol"
         }
 
         public init(from decoder: Decoder) throws {
@@ -55,6 +60,7 @@ public struct MCPConfig: Codable, Sendable {
             useShell = try c.decodeIfPresent(Bool.self, forKey: .useShell) ?? false
             toolCallTimeout = try c.decodeIfPresent(TimeInterval.self, forKey: .toolCallTimeout)
             cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+            protocolPin = try c.decodeIfPresent(MCPProtocolPin.self, forKey: .protocolPin) ?? .auto
         }
 
         public func encode(to encoder: Encoder) throws {
@@ -66,6 +72,7 @@ public struct MCPConfig: Codable, Sendable {
             try c.encode(useShell, forKey: .useShell)
             try c.encodeIfPresent(toolCallTimeout, forKey: .toolCallTimeout)
             try c.encodeIfPresent(cwd, forKey: .cwd)
+            try c.encode(protocolPin, forKey: .protocolPin)
         }
     }
     
@@ -81,6 +88,8 @@ public struct MCPConfig: Codable, Sendable {
         public let clientID: String?
         /// Per-server tool-call limit (seconds); falls back to root ``MCPConfig/toolCallTimeout`` then orchestrator default.
         public let toolCallTimeout: TimeInterval?
+        /// Which protocol era to speak: `auto` (the default) detects it. The configuration key is `protocol`.
+        public let protocolPin: MCPProtocolPin
         
         public init(
             name: String,
@@ -91,7 +100,8 @@ public struct MCPConfig: Codable, Sendable {
             requestTimeout: TimeInterval? = nil,
             maxRetries: Int? = nil,
             clientID: String? = nil,
-            toolCallTimeout: TimeInterval? = nil
+            toolCallTimeout: TimeInterval? = nil,
+            protocolPin: MCPProtocolPin = .auto
         ) {
             self.name = name
             self.url = url
@@ -102,6 +112,27 @@ public struct MCPConfig: Codable, Sendable {
             self.maxRetries = maxRetries
             self.clientID = clientID
             self.toolCallTimeout = toolCallTimeout
+            self.protocolPin = protocolPin
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case name, url, authType, authConfig, connectionTimeout, requestTimeout, maxRetries, clientID, toolCallTimeout
+            case protocolPin = "protocol"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(
+                name: try c.decode(String.self, forKey: .name),
+                url: try c.decode(String.self, forKey: .url),
+                authType: try c.decodeIfPresent(String.self, forKey: .authType),
+                authConfig: try c.decodeIfPresent(JSON.self, forKey: .authConfig),
+                connectionTimeout: try c.decodeIfPresent(TimeInterval.self, forKey: .connectionTimeout),
+                requestTimeout: try c.decodeIfPresent(TimeInterval.self, forKey: .requestTimeout),
+                maxRetries: try c.decodeIfPresent(Int.self, forKey: .maxRetries),
+                clientID: try c.decodeIfPresent(String.self, forKey: .clientID),
+                toolCallTimeout: try c.decodeIfPresent(TimeInterval.self, forKey: .toolCallTimeout),
+                protocolPin: try c.decodeIfPresent(MCPProtocolPin.self, forKey: .protocolPin) ?? .auto)
         }
     }
     
@@ -234,6 +265,8 @@ public struct MCPConfigHelper {
     
     public enum ConfigError: Error {
         case invalidMCPConfig
+        /// A server's `protocol` isn't `auto`, `modern` or `legacy`.
+        case invalidProtocol(server: String, value: String)
     }
     
     public static func parseMCPConfig(fileURL: URL) throws -> MCPConfig {
@@ -269,7 +302,8 @@ public struct MCPConfigHelper {
                         environment: envJson,
                         useShell: useShell,
                         toolCallTimeout: perServerTimeout,
-                        cwd: cwd
+                        cwd: cwd,
+                        protocolPin: try protocolPin(in: mcpServerConfig, server: name)
                     )
                 )
             }
@@ -314,7 +348,8 @@ public struct MCPConfigHelper {
                     requestTimeout: requestTimeout,
                     maxRetries: maxRetries,
                     clientID: clientID,
-                    toolCallTimeout: toolCallTimeout
+                    toolCallTimeout: toolCallTimeout,
+                    protocolPin: try protocolPin(in: remoteServerConfig, server: name)
                 ))
             }
             mcpConfig.remoteServers = remoteServerConfigs
@@ -323,6 +358,14 @@ public struct MCPConfigHelper {
         return mcpConfig
     }
     
+    private static func protocolPin(in server: [String: Any], server name: String) throws -> MCPProtocolPin {
+        guard let value = server["protocol"] else { return .auto }
+        guard let pin = (value as? String).flatMap(MCPProtocolPin.init(rawValue:)) else {
+            throw ConfigError.invalidProtocol(server: name, value: String(describing: value))
+        }
+        return pin
+    }
+
     private static func optionalTimeInterval(_ value: Any?) -> TimeInterval? {
         guard let value else { return nil }
         if let d = value as? Double { return d }
@@ -361,7 +404,8 @@ public struct MCPConfigHelper {
         requestTimeout: TimeInterval? = nil,
         maxRetries: Int? = nil,
         clientID: String? = nil,
-        toolCallTimeout: TimeInterval? = nil
+        toolCallTimeout: TimeInterval? = nil,
+        protocolPin: MCPProtocolPin = .auto
     ) -> MCPConfig.RemoteServerConfig {
         
         let dynamicClientRegConfig = MCPConfig.DynamicClientRegistrationConfig.mcpClientConfig(
@@ -395,7 +439,8 @@ public struct MCPConfigHelper {
             requestTimeout: requestTimeout,
             maxRetries: maxRetries,
             clientID: clientID,
-            toolCallTimeout: toolCallTimeout
+            toolCallTimeout: toolCallTimeout,
+            protocolPin: protocolPin
         )
     }
     
@@ -427,7 +472,8 @@ public struct MCPConfigHelper {
         requestTimeout: TimeInterval? = nil,
         maxRetries: Int? = nil,
         clientID: String? = nil,
-        toolCallTimeout: TimeInterval? = nil
+        toolCallTimeout: TimeInterval? = nil,
+        protocolPin: MCPProtocolPin = .auto
     ) -> MCPConfig.RemoteServerConfig? {
         
         guard let registrationEndpoint = serverMetadata.registrationEndpoint else {
@@ -447,7 +493,8 @@ public struct MCPConfigHelper {
             requestTimeout: requestTimeout,
             maxRetries: maxRetries,
             clientID: clientID,
-            toolCallTimeout: toolCallTimeout
+            toolCallTimeout: toolCallTimeout,
+            protocolPin: protocolPin
         )
     }
 }

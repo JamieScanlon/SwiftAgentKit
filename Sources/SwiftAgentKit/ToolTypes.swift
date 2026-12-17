@@ -214,6 +214,31 @@ public struct ToolResult: Sendable, Equatable, Codable {
     }
 }
 
+/// What a tool's provider says about its behaviour. Hints, not guarantees: a tool from an untrusted server can
+/// claim anything. `nil` means the provider didn't say.
+public struct ToolAnnotations: Sendable, Codable, Equatable {
+    /// The tool doesn't change its environment.
+    public var readOnlyHint: Bool?
+    /// The tool may make destructive changes, not only additive ones.
+    public var destructiveHint: Bool?
+    /// Calling the tool again with the same arguments has no further effect.
+    public var idempotentHint: Bool?
+    /// The tool reaches external systems.
+    public var openWorldHint: Bool?
+
+    public init(
+        readOnlyHint: Bool? = nil,
+        destructiveHint: Bool? = nil,
+        idempotentHint: Bool? = nil,
+        openWorldHint: Bool? = nil
+    ) {
+        self.readOnlyHint = readOnlyHint
+        self.destructiveHint = destructiveHint
+        self.idempotentHint = idempotentHint
+        self.openWorldHint = openWorldHint
+    }
+}
+
 /// Definition of an available tool
 public struct ToolDefinition: Sendable, Codable {
 
@@ -235,13 +260,33 @@ public struct ToolDefinition: Sendable, Codable {
     public let description: String
     public let parameters: [Parameter]
     public let type: ToolType
-   
-    
-    public init(name: String, description: String, parameters: [Parameter], type: ToolType) {
+    /// Display name, when the provider gives one.
+    public let title: String?
+    public let annotations: ToolAnnotations?
+    /// The provider's own input schema, unchanged. `$ref`s are not resolved. ``parameters`` is a flattened view of
+    /// its top-level properties.
+    public let inputSchema: JSONValue?
+    /// The schema of the tool's structured result, unchanged.
+    public let outputSchema: JSONValue?
+
+    public init(
+        name: String,
+        description: String,
+        parameters: [Parameter],
+        type: ToolType,
+        title: String? = nil,
+        annotations: ToolAnnotations? = nil,
+        inputSchema: JSONValue? = nil,
+        outputSchema: JSONValue? = nil
+    ) {
         self.name = name
         self.description = description
         self.parameters = parameters
         self.type = type
+        self.title = title
+        self.annotations = annotations
+        self.inputSchema = inputSchema
+        self.outputSchema = outputSchema
     }
     
     public enum ToolType: String, Codable, Sendable, Equatable {

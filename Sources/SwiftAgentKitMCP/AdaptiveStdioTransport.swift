@@ -73,7 +73,7 @@ public actor AdaptiveStdioTransport: Transport {
     }
     
     /// Sends data, chunking only if necessary for large messages
-    public func send(_ data: Data) async throws {
+    public func send(_ data: Data, options: TransportSendOptions) async throws {
         guard isConnected else {
             throw MCPError.transportError(Errno(rawValue: ENOTCONN))
         }

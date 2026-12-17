@@ -26,8 +26,8 @@ public enum TransportType {
         case .httpClient(let endpoint, let streaming, let timeout):
             return MCP.HTTPClientTransport(
                 endpoint: endpoint,
-                streaming: streaming,
-                sseInitializationTimeout: timeout
+                opensStandaloneStream: streaming,
+                sessionIDWaitTimeout: .seconds(timeout)
             )
         case .network(let connection):
             return MCP.NetworkTransport(connection: connection)
@@ -159,7 +159,7 @@ public actor MCPServer {
         )
         
         // Register tool handlers
-        await mcpServer?.withMethodHandler(MCP.ListTools.self) { [weak self] _ in
+        await mcpServer?.setHandler(for: MCP.ListTools.self) { [weak self] _, _ in
             guard let self = self else {
                 throw MCPError.internalError("Server was deallocated")
             }
@@ -168,7 +168,7 @@ public actor MCPServer {
             return MCP.ListTools.Result(tools: tools)
         }
         
-        await mcpServer?.withMethodHandler(MCP.CallTool.self) { [weak self] params in
+        await mcpServer?.setHandler(for: MCP.CallTool.self) { [weak self] params, _ in
             guard let self = self else {
                 throw MCPError.internalError("Server was deallocated")
             }
@@ -199,7 +199,7 @@ public actor MCPServer {
             )
         )
 
-        await mcpServer?.waitUntilCompleted()
+        try await mcpServer?.waitUntilFinished()
     }
     
     /// Stop the MCP server
@@ -264,7 +264,7 @@ public actor MCPServer {
                         switch type {
                         case "text":
                             if let text = part["text"] as? String {
-                                contentParts.append(.text(text: text, annotations: nil, _meta: nil))
+                                contentParts.append(.text(text))
                             }
                         case "resource":
                             if let resource = part["resource"] as? [String: Any],
@@ -272,15 +272,19 @@ public actor MCPServer {
                                let mimeType = resource["mimeType"] as? String {
                                 let text = resource["text"] as? String ?? resource["name"] as? String ?? ""
                                 let resourceContent = MCP.Resource.Content.text(text, uri: uri, mimeType: mimeType)
-                                contentParts.append(.resource(resource: resourceContent))
+                                contentParts.append(.resource(resourceContent))
                             }
                         case "image":
                             if let data = part["data"] as? String,
                                let mimeType = part["mimeType"] as? String {
                                 let metadata: MCP.Metadata? = (part["metadata"] as? [String: String]).map { dict in
-                                    MCP.Metadata(additionalFields: dict.mapValues { MCP.Value.string($0) })
+                                    MCP.Metadata(fields: dict.mapValues { MCP.Value.string($0) })
                                 }
-                                contentParts.append(.image(data: data, mimeType: mimeType, annotations: nil, _meta: metadata))
+                                if let bytes = Data(base64Encoded: data, options: .ignoreUnknownCharacters) {
+                                    contentParts.append(.image(bytes, mimeType: mimeType, meta: metadata))
+                                } else {
+                                    contentParts.append(.text("[Image (\(mimeType)) with invalid base64 data]"))
+                                }
                             }
                         default:
                             break
@@ -292,9 +296,9 @@ public actor MCPServer {
                 }
             }
             // Fallback to plain text if not valid JSON or parsing fails
-            return [.text(text: message, annotations: nil, _meta: nil)]
+            return [.text(message)]
         case .error(let code, let message):
-            return [.text(text: "Error [\(code)]: \(message)", annotations: nil, _meta: nil)]
+            return [.text("Error [\(code)]: \(message)")]
         }
     }
     
