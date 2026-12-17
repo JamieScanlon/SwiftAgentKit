@@ -373,7 +373,8 @@ struct MCPServerInitiatedTests {
         await client.onSubscriptionReopen { count in counts.value += [count] }
         await client.onListChanged([.tools]) { _ in }
         #expect(await eventually { counts.value == [1, 2] })
-        #expect(server.count("subscriptions/listen") == 3)
+        // Reported as the request is sent, so the server may not have it yet.
+        #expect(await eventually { server.count("subscriptions/listen") == 3 })
         await client.shutdown()
     }
 

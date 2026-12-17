@@ -3,9 +3,17 @@ import Testing
 import SwiftAgentKit
 
 @Suite struct OrchestrationObservationTests {
-    @Test("OrchestrationObservationCoordinator emits monotonic generation")
+    @Test("OrchestrationObservationCoordinator emits monotonic generation", .timeLimit(.minutes(1)))
     func testSnapshotGenerationMonotonic() async throws {
         struct MinimalLLM: LLMProtocol {
+            /// Slow to subscribe to, so a change that comes before the subscription is always missed.
+            var stateUpdates: AsyncStream<LLMRuntimeState> {
+                Thread.sleep(forTimeInterval: 0.05)
+                return AsyncStream {
+                    $0.yield(currentState)
+                    $0.finish()
+                }
+            }
             func getModelName() -> String { "minimal" }
             func getCapabilities() -> [LLMCapability] { [.completion] }
             func send(_ messages: [Message], config: LLMRequestConfig) async throws -> LLMResponse {
@@ -16,27 +24,45 @@ import SwiftAgentKit
             }
         }
 
-        let llm = StatefulLLM(baseLLM: MinimalLLM())
         let hub = AgenticLoopStateHub()
-        let coord = OrchestrationObservationCoordinator(llm: llm, agenticLoopStateHub: hub)
+        let coord = OrchestrationObservationCoordinator(llm: MinimalLLM(), agenticLoopStateHub: hub)
 
+        // A subscriber gets every change made after `snapshotUpdates()` returned, however soon.
         let stream = coord.snapshotUpdates()
         let loopID = AgenticLoopID.orchestratorSession(UUID())
+        hub.publish(loopID, .started)
+        hub.publish(loopID, .completed)
 
-        let collector = Task {
-            var previous: UInt64 = 0
-            for await event in stream {
-                #expect(event.generation > previous)
-                previous = event.generation
-                if previous >= 3 { break }
+        // The first snapshot, the model's current state and the two changes.
+        var generations: [UInt64] = []
+        for await event in stream {
+            generations.append(event.generation)
+            if generations.count == 4 { break }
+        }
+        #expect(generations == [1, 2, 3, 4])
+    }
+
+    @Test("Snapshots emitted at the same time arrive in order, and the last one is current", .timeLimit(.minutes(1)))
+    func testSimultaneousEmissionsStayOrdered() async throws {
+        let hub = AgenticLoopStateHub()
+        let coord = OrchestrationObservationCoordinator(llm: StatefulLLM(baseLLM: FastLLM()), agenticLoopStateHub: hub)
+        let first = coord.snapshotUpdates()
+        let loopID = AgenticLoopID.orchestratorSession(UUID())
+        // Each new subscriber causes an emission of its own, next to those for the changes.
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<500 {
+                group.addTask { hub.publish(loopID, .executingTools) }
+                group.addTask { _ = coord.snapshotUpdates() }
             }
         }
-
-        await Task.yield()
-        hub.publish(loopID, .started)
-        await Task.yield()
         hub.publish(loopID, .completed)
-        await collector.value
+
+        var previous: UInt64 = 0
+        for await event in first {
+            #expect(event.generation == previous + 1)
+            previous = event.generation
+            if event.snapshot.agenticLoopStates[loopID] == .completed { break }
+        }
     }
 
     @Test("currentSnapshot includes latest agentic and request states")
