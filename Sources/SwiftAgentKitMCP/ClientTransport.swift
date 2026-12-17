@@ -47,12 +47,27 @@ actor ClientTransport: Transport {
     /// Establishes connection with the transport
     func connect() async throws {
         guard !isConnected else { return }
-        
         isConnected = true
-        
-        // Start reading loop in background
-        Task.detached {
-            await self.readLoop()
+        #if canImport(Darwin)
+        // A write to a server that has exited then fails with EPIPE instead of killing the host with SIGPIPE.
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        #endif
+
+        // One task processes the chunks, so they stay in the order they were read.
+        let (chunks, chunkContinuation) = AsyncStream<Data>.makeStream()
+        outPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                // End of file: the server closed its output, usually by exiting.
+                handle.readabilityHandler = nil
+                chunkContinuation.finish()
+            } else {
+                chunkContinuation.yield(data)
+            }
+        }
+        readTask = Task { [weak self] in
+            for await chunk in chunks { await self?.processReceivedData(chunk) }
+            await self?.serverClosed()
         }
     }
     
@@ -62,12 +77,19 @@ actor ClientTransport: Transport {
         isConnected = false
         messageContinuation.finish()
         outPipe.fileHandleForReading.readabilityHandler = nil
+        readTask?.cancel()
         await chunker.clearBuffers()
         logger.info("Transport disconnected")
     }
+
+    private func serverClosed() {
+        guard isConnected else { return }
+        logger.info("The MCP server closed its output")
+        messageContinuation.finish()
+    }
     
     /// Sends data, chunking only if necessary for large messages
-    func send(_ data: Data) async throws {
+    func send(_ data: Data, options: TransportSendOptions) async throws {
         guard isConnected else {
             throw MCPError.transportError(Errno(rawValue: ENOTCONN))
         }
@@ -102,27 +124,10 @@ actor ClientTransport: Transport {
     private var inPipe: Pipe
     private var outPipe: Pipe
     private var isConnected = false
+    private var readTask: Task<Void, Never>?
     private let messageStream: AsyncThrowingStream<Data, Swift.Error>
     private let messageContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation
     private var buffer = Data() // Buffer for incoming data
-    
-    /// Continuous loop that reads and processes incoming frames
-    ///
-    /// This method runs in the background while the transport is connected,
-    /// reading frames, reassembling chunked messages, and yielding complete
-    /// messages to the stream. Messages are filtered to remove log output
-    /// that might interfere with the MCP protocol.
-    private func readLoop() async {
-        outPipe.fileHandleForReading.readabilityHandler = { pipeHandle in
-            let data = pipeHandle.availableData
-            guard !data.isEmpty else { return }
-            
-            // Process the received data in an actor-isolated context
-            Task {
-                await self.processReceivedData(data)
-            }
-        }
-    }
     
     /// Process received data in an actor-isolated context
     private func processReceivedData(_ data: Data) async {

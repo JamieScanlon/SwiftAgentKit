@@ -442,6 +442,6 @@ The server is compatible with your existing `MCPClient` implementation. You can:
 
 ## Requirements
 
-- macOS 13.0+ / iOS 16.0+ / visionOS 1.0+
-- Swift 6.0+
-- MCP swift-sdk 0.9.0+
+- macOS 15.0+ / iOS 18.0+ / visionOS 2.0+
+- Swift 6.2.3+
+- MCP swift-sdk 1.0.0+

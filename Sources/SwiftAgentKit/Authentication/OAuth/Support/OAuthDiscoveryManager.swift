@@ -72,7 +72,8 @@ public actor OAuthDiscoveryManager {
                 metadata: ["authorizationServerURL": .string(preConfiguredURL.absoluteString)]
             )
             do {
-                let metadata = try await oauthServerClient.discoverAuthorizationServerMetadata(issuerURL: preConfiguredURL)
+                let metadata = try await oauthServerClient.discoverAuthorizationServerMetadata(
+                    issuerURL: preConfiguredURL, acceptsAnyIssuer: true)
                 logger.info("Successfully discovered authorization server metadata using pre-configured URL")
                 return metadata
             } catch {
@@ -247,7 +248,8 @@ public actor OAuthDiscoveryManager {
                     "Attempting fallback to pre-configured authorization server URL",
                     metadata: ["authorizationServerURL": .string(fallbackURL.absoluteString)]
                 )
-                return try await oauthServerClient.discoverAuthorizationServerMetadata(issuerURL: fallbackURL)
+                return try await oauthServerClient.discoverAuthorizationServerMetadata(
+                    issuerURL: fallbackURL, acceptsAnyIssuer: true)
             } else {
                 throw OAuthDiscoveryError.authorizationServerDiscoveryFailed(
                     "Authorization server discovery failed and no fallback URL provided"

@@ -196,6 +196,12 @@ Once protected resource metadata is discovered, the system discovers the authori
 
 ## Security Features
 
+### Issuer checks
+
+- Authorization server metadata must name the issuer it was fetched for. Only a missing or extra `/` after the host is tolerated.
+- An `iss` in the authorization response must be that issuer exactly. If the server advertises `authorization_response_iss_parameter_supported`, a response without `iss` is refused. Custom `OAuthCallbackReceiver`s must pass the parameter on as `CallbackResult.issuer`.
+- Stored tokens and client IDs are used only at the issuer they came from. When an MCP server moves to another one, the client registers again. A client ID you configured yourself fails with `OAuthError.authorizationServerChanged` instead: configure one for the new server, then call `MCPOAuthHandler.removeAuthentication(for:)`.
+
 ### PKCE (Proof Key for Code Exchange)
 
 The implementation enforces PKCE as required by OAuth 2.1 and MCP specification:

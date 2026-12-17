@@ -23,12 +23,19 @@ public final class OAuthCallbackServer: OAuthCallbackReceiver, @unchecked Sendab
         public let state: String?
         public let error: String?
         public let errorDescription: String?
+        /// The redirect's `iss` parameter, decoded: the authorization server that sent the response (RFC 9207). A
+        /// custom ``OAuthCallbackReceiver`` must pass it on. Without it, sign-in fails at servers that promise one.
+        public let issuer: String?
         
-        public init(authorizationCode: String?, state: String?, error: String?, errorDescription: String?) {
+        public init(
+            authorizationCode: String?, state: String?, error: String?, errorDescription: String?,
+            issuer: String? = nil
+        ) {
             self.authorizationCode = authorizationCode
             self.state = state
             self.error = error
             self.errorDescription = errorDescription
+            self.issuer = issuer
         }
         
         public var isSuccess: Bool {
@@ -218,13 +225,14 @@ public final class OAuthCallbackServer: OAuthCallbackReceiver, @unchecked Sendab
             authorizationCode: authCode,
             state: state,
             error: error,
-            errorDescription: errorDescription
+            errorDescription: errorDescription,
+            issuer: queryItems.first { $0.name == "iss" }?.value
         )
         
-        // Send success response
+        // The sender isn't validated yet, so its error text isn't shown here.
         let responseBody = result.isSuccess ?
-            "✅ Authentication successful! You can close this window." :
-            "❌ Authentication failed: \(error ?? "Unknown error")"
+            "Response received. You can close this window." :
+            "Authentication failed. You can close this window."
             
         Task { await sendResponse(connection: connection, statusCode: 200, body: responseBody) }
         

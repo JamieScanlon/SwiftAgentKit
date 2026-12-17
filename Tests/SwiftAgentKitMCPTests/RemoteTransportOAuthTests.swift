@@ -204,7 +204,7 @@ struct RemoteTransportOAuthTests {
         )
         
         do {
-            try await transport.connect()
+            try await transport.connectAndInitialize()
             #expect(Bool(false), "Expected connection to fail")
         } catch let error as RemoteTransport.RemoteTransportError {
             // Should get either network error (for non-existent server) or OAuth discovery requirement
@@ -243,7 +243,7 @@ struct RemoteTransportOAuthTests {
         )
         
         do {
-            try await transport.connect()
+            try await transport.connectAndInitialize()
             #expect(Bool(false), "Expected connection to fail")
         } catch let error as RemoteTransport.RemoteTransportError {
             // Should get network error, not OAuth discovery

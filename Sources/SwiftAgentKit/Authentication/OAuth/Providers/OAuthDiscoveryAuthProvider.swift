@@ -43,6 +43,8 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
     // Dynamic client registration state
     private var registeredClientId: String?
     private var registeredClientSecret: String?
+    /// The authorization server the client is registered with
+    private var registeredIssuer: String?
     
     /// Initialize OAuth Discovery authentication provider
     /// - Parameters:
@@ -249,6 +251,13 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
             throw AuthenticationError.authenticationFailed("No OAuth server metadata available")
         }
         
+        // A registration is only good at the authorization server that issued it.
+        if registeredClientId != nil, registeredIssuer != metadata.issuer {
+            logger.info("The resource moved to another authorization server; registering again")
+            registeredClientId = nil
+            registeredClientSecret = nil
+        }
+
         // If we already have a registered client ID, use it
         if let registeredClientId = registeredClientId {
             logger.info("Using existing registered client ID: \(registeredClientId)")
@@ -333,6 +342,7 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
             // Store the registered client credentials
             registeredClientId = response.clientId
             registeredClientSecret = response.clientSecret
+            registeredIssuer = metadata.issuer
             
             logger.info("Dynamic client registration completed successfully")
             logger.debug(
@@ -559,13 +569,17 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
         // 4. Exchange the code for tokens
         
         // Throw the new OAuth manual flow required error with all necessary metadata
-        let additionalMetadata = [
+        var additionalMetadata = [
             "authorization_endpoint": authorizationEndpoint,
             "token_endpoint": tokenEndpoint,
             "code_challenge": codeChallenge,
             "code_challenge_method": "S256",
             "response_type": "code"
         ]
+        additionalMetadata["issuer"] = metadata.issuer
+        if metadata.authorizationResponseIssParameterSupported == true {
+            additionalMetadata["authorization_response_iss_parameter_supported"] = "true"
+        }
         
         throw OAuthManualFlowRequired(
             authorizationURL: finalAuthURL,
@@ -645,10 +659,6 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
         
         request.httpBody = bodyComponents.query?.data(using: .utf8)
         
-        // Log the complete token exchange request for debugging
-        if let requestBody = String(data: request.httpBody ?? Data(), encoding: .utf8) {
-            logger.info("Token exchange request body: \(requestBody)")
-        }
         logger.info("Token exchange request URL: \(tokenURL)")
         logger.info("Token exchange request headers: \(request.allHTTPHeaderFields ?? [:])")
         
@@ -662,7 +672,6 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
             guard 200...299 ~= httpResponse.statusCode else {
                 let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
                 logger.error("Token exchange failed with status \(httpResponse.statusCode): \(errorMessage)")
-                logger.error("Token exchange request that failed: \(String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "unknown")")
                 throw AuthenticationError.authenticationFailed("Token exchange failed: \(errorMessage)")
             }
             
@@ -736,10 +745,6 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
         
         request.httpBody = bodyComponents.query?.data(using: .utf8)
         
-        // Log the complete token refresh request for debugging
-        if let requestBody = String(data: request.httpBody ?? Data(), encoding: .utf8) {
-            logger.info("Token refresh request body: \(requestBody)")
-        }
         logger.info("Token refresh request URL: \(tokenURL)")
         logger.info("Token refresh request headers: \(request.allHTTPHeaderFields ?? [:])")
         
@@ -753,7 +758,6 @@ public actor OAuthDiscoveryAuthProvider: AuthenticationProvider {
             guard 200...299 ~= httpResponse.statusCode else {
                 let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
                 logger.error("Token refresh failed with status \(httpResponse.statusCode): \(errorMessage)")
-                logger.error("Token refresh request that failed: \(String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "unknown")")
                 throw AuthenticationError.authenticationFailed("Token refresh failed: \(errorMessage)")
             }
             

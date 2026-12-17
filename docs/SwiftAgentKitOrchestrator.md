@@ -22,6 +22,7 @@
 |----------|---------|
 | `streamingEnabled` | Use `llm.stream` vs `llm.send` for each LLM step |
 | `mcpEnabled` | Use `mcpManager` for tool dispatch when configured |
+| `mcpToolDispatch` | `.orchestrator` (default): the orchestrator lists and runs the manager's tools. `.host`: your own `ToolProvider` does, and the manager is attached only for its connections |
 | `a2aIntegration` | How A2A agents are registered and executed (see table below). Replaces deprecated `a2aEnabled`. |
 | `acpEnabled` | Use `acpManager` for ACP agent tool calls |
 | `mcpConnectionTimeout` | Seconds for MCP connections when the orchestrator creates its own `MCPManager` |
@@ -182,11 +183,11 @@ try await orchestrator.updateConversation(messages, availableTools: tools)
 
 For each `ToolCall`, the orchestrator aggregates responses from (in order):
 
-1. **MCP** — if `mcpManager != nil` and `mcpEnabled`  
+1. **MCP** — if `mcpManager != nil`, `mcpEnabled` and `mcpToolDispatch == .orchestrator`. The result keeps every part, and a tool's own error becomes `success: false`. `MCPManager.setResultProjection(_:)` changes how it is built  
 2. **A2A** — if prior steps did not handle the call, `a2aManager != nil`, and `a2aIntegration == .inlineExecution`  
 3. **`ToolManager`** — if still unresolved and `toolManager` is set  
 
-Each step is wrapped with **`withToolCallTimeout`** (`SwiftAgentKit`) inside **`MCPManager.toolCall`** and **`A2AManager.agentCall`** (orchestrator passes **`OrchestratorConfig.toolCallTimeout`** as the fallback). The effective limit is:
+Each step is wrapped with **`withToolCallTimeout`** (`SwiftAgentKit`) inside **`MCPManager.callTool`** and **`A2AManager.agentCall`** (orchestrator passes **`OrchestratorConfig.toolCallTimeout`** as the fallback). The effective limit is:
 
 - **MCP** — per-server `toolCallTimeout` / `timeout` on each **`mcpServers`** or **`remoteServers`** entry, else root MCP JSON, else **`config.toolCallTimeout`**. MCP `tools/call` also uses a **hard disconnect on timeout** inside ``MCPClient/callTool`` so wedged stdio/JSON-RPC waiters resume; see [MCP — Tool-call timeouts and disconnect](MCP.md#tool-call-timeouts-and-disconnect).
 - **A2A** — per-server `toolCallTimeout` / `timeout` on each **`a2aServers`** entry, else root A2A JSON, else **`config.toolCallTimeout`**.
@@ -194,7 +195,7 @@ Each step is wrapped with **`withToolCallTimeout`** (`SwiftAgentKit`) inside **`
 
 Values from JSON must be **positive** (seconds); zero or negative values are ignored and the next fallback is used. If the step **throws** (including timeout), the orchestrator appends a **tool-role** `LLMResponse` with an error string (timeouts use `ToolCallTimeoutError.message`) and does not try later backends for that failed step’s error path—so the agentic loop can continue. Other failures from MCP/A2A are surfaced the same way (not only logged).
 
-For **`invokeTool` / `invokeTools`**, timeout failures map to `ToolResult(success: false, error: ToolCallTimeoutError.message)` with `metadata.errorClass == "timeout"` and `metadata.timeoutSeconds`. MCP connection/transport failures map to `errorClass: "mcp_error"`.
+For **`invokeTool` / `invokeTools`**, timeout failures map to `ToolResult(success: false, error: ToolCallTimeoutError.message)` with `metadata.errorClass == "timeout"` and `metadata.timeoutSeconds`. MCP connection/transport failures map to `errorClass: "mcp_error"`, a connection lost during the call to `"outcome_unknown"`, and a call that only got new credentials to `"authentication_refreshed"`. Neither of the last two was sent again.
 
 Outer ``withToolCallTimeout`` cancellation is **cooperative**; for MCP stdio, client disconnect-on-timeout is required to unblock hung JSON-RPC waiters. Treat a timed-out MCP client as unhealthy until reconnect.
 

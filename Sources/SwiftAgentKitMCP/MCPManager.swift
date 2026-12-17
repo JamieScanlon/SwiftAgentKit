@@ -10,6 +10,7 @@ import Logging
 import MCP
 import SwiftAgentKit
 import EasyJSON
+import Synchronization
 
 /// Manages tool calling via MCP
 /// Loads a configuration of available MCP servers
@@ -24,6 +25,30 @@ public actor MCPManager {
     private let logger: Logger
     private let connectionTimeout: TimeInterval
     private let oauthHandler: MCPOAuthHandler?
+    private let configureClient: ClientConfiguration?
+    private let rememberedEra: RememberedEra?
+    private var resultProjection: ResultProjection?
+
+    /// Sets up a client the manager created, before it connects. This is where a host installs its input request
+    /// handler, server logging and list-changed callback, so they are in place for the handshake and after a reconnect.
+    public typealias ClientConfiguration = @Sendable (MCPClient) async -> Void
+    /// The era an earlier connection to the named server found, from the host's own store. Read the new one from
+    /// ``MCPClient/connectionInfo`` after connecting.
+    public typealias RememberedEra = @Sendable (_ serverName: String) async -> MCPProtocolEra?
+    /// Turns a tool's raw result into the result everything else sees.
+    public typealias ResultProjection = @Sendable (MCPCallToolOutcome, ToolCall) async throws -> ToolResult
+
+    /// Why a configured server isn't connected.
+    public struct ConnectionFailure: Sendable {
+        public let error: any Error
+        /// What was tried to settle the protocol era.
+        public let detection: MCPEraDetectionTrace?
+        /// The HTTP status the handshake failed with, over HTTP.
+        public var httpStatus: Int? { detection?.lastHTTPStatus }
+    }
+
+    /// Configured servers that failed to connect, by name. A successful reconnect removes the entry.
+    public private(set) var connectionFailures: [String: ConnectionFailure] = [:]
 
     /// - Parameters:
     ///   - connectionTimeout: Timeout for MCP connections.
@@ -31,13 +56,19 @@ public actor MCPManager {
     ///   - oauthHandler: Optional OAuth handler. When set, remote servers that require manual OAuth
     ///     are connected via the handler (callback server, token exchange, storage). When nil,
     ///     such servers fail with ``OAuthManualFlowRequired`` and are not opened in a browser.
+    ///   - configureClient: See ``ClientConfiguration``.
+    ///   - rememberedEra: See ``RememberedEra``.
     public init(
         connectionTimeout: TimeInterval = 30.0,
         logger: Logger? = nil,
-        oauthHandler: MCPOAuthHandler? = nil
+        oauthHandler: MCPOAuthHandler? = nil,
+        configureClient: ClientConfiguration? = nil,
+        rememberedEra: RememberedEra? = nil
     ) {
         self.connectionTimeout = connectionTimeout
         self.oauthHandler = oauthHandler
+        self.configureClient = configureClient
+        self.rememberedEra = rememberedEra
         let resolvedLogger = logger ?? SwiftAgentKitLogging.logger(
             for: .mcp("MCPManager"),
             metadata: SwiftAgentKitLogging.metadata(
@@ -105,6 +136,7 @@ public actor MCPManager {
         self.clients = clients
         serverBootCalls = []
         remoteServers = []
+        connectionFailures = [:]
         globalEnvironment = .object([:])
         #if os(macOS) || os(Linux) || os(Windows)
         localServerProcesses = [:]
@@ -137,16 +169,83 @@ public actor MCPManager {
         toolCallTimeout = nil
         serverBootCalls = []
         remoteServers = []
+        connectionFailures = [:]
         globalEnvironment = .object([:])
         state = .notReady
     }
     
     /// Dispatches a tool call to the first MCP client that handles it. Each client uses its own resolved timeout (per-server config, then root MCP config, then `orchestratorDefaultTimeout`).
     ///
-    /// Primary unblock on timeout is ``MCPClient/callTool(_:arguments:timeoutSeconds:)`` which
-    /// disconnects the SDK client so hung JSON-RPC waiters resume. The outer
-    /// ``withToolCallTimeout`` is defense in depth (cooperative cancel).
+    /// On timeout ``MCPClient/callTool(_:arguments:timeoutSeconds:)`` disconnects the client, so hung JSON-RPC
+    /// waiters resume.
+    ///
+    /// The responses don't say whether the tool reported an error. Use
+    /// ``callTool(_:orchestratorDefaultTimeout:)`` for the complete result.
     public func toolCall(_ toolCall: ToolCall, orchestratorDefaultTimeout: TimeInterval = 300) async throws -> [LLMResponse]? {
+        try await firstResult(of: toolCall, orchestratorDefaultTimeout: orchestratorDefaultTimeout) { client, seconds in
+            try await client.callTool(
+                toolCall.name, arguments: toolCall.argumentsToValue(), timeoutSeconds: seconds)
+        }.map { Self.llmResponses(from: $0, toolCallId: toolCall.id) }
+    }
+
+    /// Dispatches a tool call like ``toolCall(_:orchestratorDefaultTimeout:)`` and returns the complete result: every
+    /// content part in order, and a failure when the tool reported an error.
+    ///
+    /// The result goes through the projection set with ``setResultProjection(_:)``, or
+    /// ``MCPCallToolOutcome/toolResult(toolCallId:)`` without one.
+    /// - Returns: `nil` when no client has the tool.
+    public func callTool(_ toolCall: ToolCall, orchestratorDefaultTimeout: TimeInterval = 300) async throws -> ToolResult? {
+        let outcome = try await firstResult(of: toolCall, orchestratorDefaultTimeout: orchestratorDefaultTimeout) {
+            client, seconds -> MCPCallToolOutcome? in
+            guard await client.tools.contains(where: { $0.name == toolCall.name }) else { return nil }
+            return try await client.callToolRaw(
+                name: toolCall.name, arguments: JSONValue(.object(toolCall.argumentsToValue())),
+                timeout: .seconds(seconds))
+        }
+        guard let outcome else { return nil }
+        if let resultProjection { return try await resultProjection(outcome, toolCall) }
+        return outcome.toolResult(toolCallId: toolCall.id)
+    }
+
+    /// Replaces how ``callTool(_:orchestratorDefaultTimeout:)``, and so the orchestrator, turns raw results into tool
+    /// results. `nil` restores the default.
+    public func setResultProjection(_ projection: ResultProjection?) {
+        resultProjection = projection
+    }
+
+    /// The client whose server has the tool: a connected one when there is a choice.
+    public func client(owningTool name: String) async -> MCPClient? {
+        var disconnected: MCPClient?
+        for client in clients where await client.tools.contains(where: { $0.name == name }) {
+            if await client.state == .connected { return client }
+            disconnected = disconnected ?? client
+        }
+        return disconnected
+    }
+
+    /// ``MCPClient/callToolRaw(name:arguments:meta:inputResponses:requestState:timeout:)`` on the client that owns the
+    /// tool. Without a `timeout` the server's own limit applies, then the configuration's.
+    public func callToolRaw(
+        name: String,
+        arguments: JSONValue,
+        meta: JSONValue? = nil,
+        inputResponses: [String: JSONValue]? = nil,
+        requestState: String? = nil,
+        timeout: Duration? = nil
+    ) async throws -> MCPCallToolOutcome {
+        guard let client = await client(owningTool: name) else { throw MCPManagerError.toolNotFound(name) }
+        let limit = Self.resolvedToolCallTimeout(
+            client: client.toolCallTimeout, configDefault: toolCallTimeout, orchestrator: 300)
+        return try await client.callToolRaw(
+            name: name, arguments: arguments, meta: meta, inputResponses: inputResponses, requestState: requestState,
+            timeout: timeout ?? .seconds(limit))
+    }
+
+    /// The result of the first client that has the tool. A disconnected client doesn't keep another from answering.
+    private func firstResult<T: Sendable>(
+        of toolCall: ToolCall, orchestratorDefaultTimeout: TimeInterval,
+        _ call: (MCPClient, TimeInterval) async throws -> T?
+    ) async throws -> T? {
         var sawNotConnected = false
         for client in clients {
             let seconds = Self.resolvedToolCallTimeout(
@@ -155,19 +254,10 @@ public actor MCPManager {
                 orchestrator: orchestratorDefaultTimeout
             )
             do {
-                let contents = try await withToolCallTimeout(seconds, toolName: toolCall.name) {
-                    try await client.callTool(
-                        toolCall.name,
-                        arguments: toolCall.argumentsToValue(),
-                        timeoutSeconds: seconds
-                    )
-                }
-                if let contents = contents {
-                    return Self.llmResponses(from: contents, toolCallId: toolCall.id)
-                }
+                if let result = try await call(client, seconds) { return result }
             } catch MCPClient.MCPClientError.notConnected {
-                // Ownership-first callTool only throws notConnected for tools this client
-                // still advertises. Skip and try other clients; rethrow below if none handle it.
+                // Only thrown for tools this client still advertises. Try the other clients; rethrow below if none
+                // handle it.
                 sawNotConnected = true
                 logger.warning(
                     "Skipping disconnected MCP client",
@@ -176,7 +266,6 @@ public actor MCPManager {
                         ("tool", .string(toolCall.name))
                     )
                 )
-                continue
             }
         }
         if sawNotConnected {
@@ -224,6 +313,7 @@ public actor MCPManager {
         }
 
         let existing = clients[index]
+        let lastEra = await existing.connectionInfo?.era
         await existing.shutdown()
         clients.remove(at: index)
 
@@ -238,21 +328,24 @@ public actor MCPManager {
             let result = await Self.bootAndConnectOneLocalServer(
                 bootCall: bootCall,
                 globalEnvironment: globalEnvironment,
-                connectionTimeout: connectionTimeout,
-                serverManager: MCPServerManager()
+                serverManager: MCPServerManager(),
+                client: await makeClient(for: bootCall),
+                rememberedEra: await rememberedEra?(name) ?? lastEra
             )
             switch result {
             case .success(_, let client, let process):
                 let insertAt = min(index, clients.count)
                 clients.insert(client, at: insertAt)
                 localServerProcesses[name] = process.value
+                connectionFailures[name] = nil
                 await buildToolsJson()
                 logger.info(
                     "Reconnected local MCP client",
                     metadata: SwiftAgentKitLogging.metadata(("server", .string(name)))
                 )
                 return true
-            case .failure(_, let kind, let elapsed):
+            case .failure(_, let failure, let kind, let elapsed):
+                connectionFailures[name] = failure
                 logger.error(
                     "reconnectClient failed for local MCP server",
                     metadata: SwiftAgentKitLogging.metadata(
@@ -273,17 +366,14 @@ public actor MCPManager {
         }
 
         if let remoteConfig = remoteServers.first(where: { $0.name == name }) {
+            let client = await makeClient(for: remoteConfig)
             do {
-                let client = MCPClient(
-                    name: remoteConfig.name,
-                    version: "0.1.3",
-                    connectionTimeout: remoteConfig.connectionTimeout ?? connectionTimeout,
-                    toolCallTimeout: remoteConfig.toolCallTimeout
-                )
                 let effectiveOAuthHandler = oauthHandler ?? MCPOAuthHandler()
-                try await effectiveOAuthHandler.connectToRemoteServer(client: client, config: remoteConfig)
+                try await effectiveOAuthHandler.connectToRemoteServer(
+                    client: client, config: remoteConfig, rememberedEra: await rememberedEra?(name) ?? lastEra)
                 let insertAt = min(index, clients.count)
                 clients.insert(client, at: insertAt)
+                connectionFailures[name] = nil
                 await buildToolsJson()
                 logger.info(
                     "Reconnected remote MCP client",
@@ -291,6 +381,7 @@ public actor MCPManager {
                 )
                 return true
             } catch {
+                connectionFailures[name] = ConnectionFailure(error: error, detection: await client.detectionTrace)
                 logger.error(
                     "reconnectClient failed for remote MCP server",
                     metadata: SwiftAgentKitLogging.metadata(
@@ -311,7 +402,7 @@ public actor MCPManager {
 
     private func indexOfClient(named name: String) async -> Int? {
         for (index, client) in clients.enumerated() {
-            if await client.name == name {
+            if client.name == name {
                 return index
             }
         }
@@ -400,6 +491,7 @@ public actor MCPManager {
         serverBootCalls = config.serverBootCalls
         remoteServers = config.remoteServers
         globalEnvironment = config.globalEnvironment
+        connectionFailures = [:]
         var failedServers: [String] = []
         
         // Create clients for local servers (stdio): boot-and-connect each server
@@ -433,18 +525,13 @@ public actor MCPManager {
         }
 
         for remoteConfig in config.remoteServers {
+            let client = await makeClient(for: remoteConfig)
             do {
-                let client = MCPClient(
-                    name: remoteConfig.name,
-                    version: "0.1.3",
-                    connectionTimeout: remoteConfig.connectionTimeout ?? connectionTimeout,
-                    toolCallTimeout: remoteConfig.toolCallTimeout
-                )
-
+                let era = await rememberedEra?(remoteConfig.name)
                 if let handler = effectiveOAuthHandler {
-                    try await handler.connectToRemoteServer(client: client, config: remoteConfig)
+                    try await handler.connectToRemoteServer(client: client, config: remoteConfig, rememberedEra: era)
                 } else {
-                    try await client.connectToRemoteServer(config: remoteConfig)
+                    try await client.connectToRemoteServer(config: remoteConfig, rememberedEra: era)
                 }
 
                 clients.append(client)
@@ -455,8 +542,12 @@ public actor MCPManager {
 
             } catch let mcpError as MCPClient.MCPClientError {
                 logMCPClientError(mcpError, serverName: remoteConfig.name)
+                connectionFailures[remoteConfig.name] = ConnectionFailure(
+                    error: mcpError, detection: await client.detectionTrace)
                 failedServers.append(remoteConfig.name)
             } catch let oauthFlowError as OAuthManualFlowRequired {
+                connectionFailures[remoteConfig.name] = ConnectionFailure(
+                    error: oauthFlowError, detection: await client.detectionTrace)
                 logger.warning(
                     "OAuth sign-in required for MCP server — use MCPOAuthHandler to complete authentication",
                     metadata: SwiftAgentKitLogging.metadata(
@@ -466,6 +557,8 @@ public actor MCPManager {
                 )
                 failedServers.append(remoteConfig.name)
             } catch {
+                connectionFailures[remoteConfig.name] = ConnectionFailure(
+                    error: error, detection: await client.detectionTrace)
                 logger.error(
                     "Failed to connect to remote MCP server",
                     metadata: SwiftAgentKitLogging.metadata(
@@ -490,6 +583,28 @@ public actor MCPManager {
         await buildToolsJson()
     }
 
+    private func makeClient(for config: MCPConfig.RemoteServerConfig) async -> MCPClient {
+        let client = MCPClient(
+            name: config.name,
+            version: "0.1.3",
+            connectionTimeout: config.connectionTimeout ?? connectionTimeout,
+            toolCallTimeout: config.toolCallTimeout
+        )
+        await configureClient?(client)
+        return client
+    }
+
+    private func makeClient(for bootCall: MCPConfig.ServerBootCall) async -> MCPClient {
+        let client = MCPClient(
+            name: bootCall.name,
+            version: "0.1.3",
+            connectionTimeout: connectionTimeout,
+            toolCallTimeout: bootCall.toolCallTimeout
+        )
+        await configureClient?(client)
+        return client
+    }
+
     #if os(macOS) || os(Linux) || os(Windows)
     /// Boots and connects each local stdio server in parallel. Failures terminate that
     /// subprocess and continue; peers are never blocked behind a hung boot/connect.
@@ -498,18 +613,20 @@ public actor MCPManager {
         failedServers: inout [String]
     ) async {
         let serverManager = MCPServerManager()
-        let timeout = connectionTimeout
         let globalEnvironment = config.globalEnvironment
         let bootCalls = config.serverBootCalls
 
         await withTaskGroup(of: LocalBootResult.self) { group in
             for bootCall in bootCalls {
+                let client = await makeClient(for: bootCall)
+                let era = await rememberedEra?(bootCall.name)
                 group.addTask {
                     await Self.bootAndConnectOneLocalServer(
                         bootCall: bootCall,
                         globalEnvironment: globalEnvironment,
-                        connectionTimeout: timeout,
-                        serverManager: serverManager
+                        serverManager: serverManager,
+                        client: client,
+                        rememberedEra: era
                     )
                 }
             }
@@ -523,8 +640,9 @@ public actor MCPManager {
                         "Successfully connected to local MCP server",
                         metadata: SwiftAgentKitLogging.metadata(("server", .string(name)))
                     )
-                case .failure(let name, let kind, let elapsed):
+                case .failure(let name, let failure, let kind, let elapsed):
                     failedServers.append(name)
+                    connectionFailures[name] = failure
                     logger.warning(
                         "MCP server failed; continuing with remaining clients",
                         metadata: SwiftAgentKitLogging.metadata(
@@ -543,34 +661,27 @@ public actor MCPManager {
     private nonisolated static func bootAndConnectOneLocalServer(
         bootCall: MCPConfig.ServerBootCall,
         globalEnvironment: JSON,
-        connectionTimeout: TimeInterval,
-        serverManager: MCPServerManager
+        serverManager: MCPServerManager,
+        client: MCPClient,
+        rememberedEra: MCPProtocolEra?
     ) async -> LocalBootResult {
         let start = ContinuousClock.now
-        var process: Process?
+        let process = CurrentProcess()
         do {
-            let pipes = try await serverManager.bootServer(
-                bootCall: bootCall,
-                globalEnvironment: globalEnvironment
-            )
-            process = pipes.process
-            let client = MCPClient(
-                name: bootCall.name,
-                version: "0.1.3",
-                connectionTimeout: connectionTimeout,
-                toolCallTimeout: bootCall.toolCallTimeout
-            )
-            // connect(inPipe:) already loads tools under connectionTimeout.
-            try await client.connect(inPipe: pipes.inPipe, outPipe: pipes.outPipe)
-            return .success(
-                name: bootCall.name,
-                client: client,
-                process: UncheckedProcess(pipes.process)
-            )
-        } catch {
-            if let process {
-                Shell.terminateProcess(process)
+            // Settling the protocol era can take a second start. This also loads the tools under connectionTimeout.
+            try await client.connect(protocolPin: bootCall.protocolPin, rememberedEra: rememberedEra) {
+                process.replace(with: nil)
+                let launched = try await serverManager.bootServer(
+                    bootCall: bootCall,
+                    globalEnvironment: globalEnvironment
+                )
+                process.replace(with: launched.process)
+                return (inPipe: launched.inPipe, outPipe: launched.outPipe)
             }
+            guard let running = process.value else { throw MCPClient.MCPClientError.processTerminated("not started") }
+            return .success(name: bootCall.name, client: client, process: UncheckedProcess(running))
+        } catch {
+            process.replace(with: nil)
             let elapsed = start.elapsedSeconds(until: ContinuousClock.now)
             let kind: String
             if let mcpError = error as? MCPClient.MCPClientError {
@@ -589,7 +700,9 @@ public actor MCPManager {
             } else {
                 kind = String(describing: error)
             }
-            return .failure(name: bootCall.name, kind: kind, elapsed: elapsed)
+            return .failure(
+                name: bootCall.name, failure: ConnectionFailure(error: error, detection: await client.detectionTrace),
+                kind: kind, elapsed: elapsed)
         }
     }
     #endif
@@ -675,6 +788,17 @@ public actor MCPManager {
     
 }
 
+public enum MCPManagerError: LocalizedError, Equatable {
+    /// No connected server has this tool.
+    case toolNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .toolNotFound(let name): return "No MCP server has a tool named '\(name)'"
+        }
+    }
+}
+
 extension Tool {
     
     func toolCallJson() -> [String: Any] {
@@ -752,7 +876,23 @@ extension ToolCall {
 /// `Process` is wrapped as `@unchecked Sendable` so it can cross the task-group boundary.
 private enum LocalBootResult: Sendable {
     case success(name: String, client: MCPClient, process: UncheckedProcess)
-    case failure(name: String, kind: String, elapsed: TimeInterval)
+    case failure(name: String, failure: MCPManager.ConnectionFailure, kind: String, elapsed: TimeInterval)
+}
+
+/// The process a boot started last. Replacing it stops the one before.
+private final class CurrentProcess: Sendable {
+    private let process = Mutex<UncheckedProcess?>(nil)
+
+    var value: Process? { process.withLock { $0?.value } }
+
+    func replace(with new: Process?) {
+        let new = new.map(UncheckedProcess.init)
+        let previous = process.withLock { current in
+            defer { current = new }
+            return current
+        }
+        if let previous { Shell.terminateProcess(previous.value) }
+    }
 }
 
 private struct UncheckedProcess: @unchecked Sendable {

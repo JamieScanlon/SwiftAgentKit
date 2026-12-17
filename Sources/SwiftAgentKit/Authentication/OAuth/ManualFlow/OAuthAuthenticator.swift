@@ -22,6 +22,12 @@ public enum OAuthError: Error, LocalizedError {
     case serverError(String)
     case invalidConfiguration(String)
     case stateMismatch
+    /// The authorization response came from another authorization server than the one asked, or doesn't say which one
+    /// although that server promises to (RFC 9207). Nothing from the response was used.
+    case issuerMismatch(expected: String, received: String?)
+    /// The server moved to another authorization server, but the configured client ID was registered with the
+    /// previous one.
+    case authorizationServerChanged(previous: String, current: String)
     
     public var errorDescription: String? {
         switch self {
@@ -53,6 +59,10 @@ public enum OAuthError: Error, LocalizedError {
             return "Invalid OAuth configuration: \(message)"
         case .stateMismatch:
             return "OAuth state mismatch"
+        case .issuerMismatch(let expected, let received):
+            return "The authorization response is not from \(expected) (it names \(received ?? "no issuer"))"
+        case .authorizationServerChanged(let previous, let current):
+            return "The server now uses the authorization server \(current), but the configured client ID was used with \(previous). Configure a client ID for the new one, then remove the stored sign-in."
         }
     }
 }
@@ -167,6 +177,8 @@ extension OAuthAuthenticator {
         }
         let result = try await receiver.waitForCallback(timeout: 300)
         
+        // An error response counts only once its sender is known.
+        try Self.validateIssuer(of: result, for: oauthFlowError)
         if let error = result.error {
             throw OAuthError.networkError("OAuth error: \(error)")
         }
@@ -189,6 +201,21 @@ extension OAuthAuthenticator {
         )
     }
     
+    /// RFC 9207 §2.4: a present `iss` must be the issuer, character for character. An absent one is refused only when
+    /// the authorization server's metadata promises it.
+    private static func validateIssuer(
+        of result: OAuthCallbackServer.CallbackResult, for flow: OAuthManualFlowRequired
+    ) throws {
+        guard let expected = flow.issuer else { return }
+        if let received = result.issuer {
+            guard received == expected else {
+                throw OAuthError.issuerMismatch(expected: expected, received: received)
+            }
+        } else if flow.responseIssuerRequired {
+            throw OAuthError.issuerMismatch(expected: expected, received: nil)
+        }
+    }
+
     /// Token exchange for authorization_code grant with optional PKCE (code_verifier) and resource.
     /// Uses the configured token exchanger, or `DefaultOAuthTokenExchanger` if none was provided.
     public func exchangeCodeForToken(

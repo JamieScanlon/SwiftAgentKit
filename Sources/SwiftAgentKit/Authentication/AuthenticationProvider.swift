@@ -141,4 +141,12 @@ public struct OAuthManualFlowRequired: LocalizedError, Sendable {
         self.resourceURI = resourceURI
         self.additionalMetadata = additionalMetadata
     }
+
+    /// The authorization server asked, from its metadata: `additionalMetadata["issuer"]`.
+    public var issuer: String? { additionalMetadata["issuer"] }
+
+    /// Whether that server promises to name itself in every authorization response.
+    var responseIssuerRequired: Bool {
+        additionalMetadata["authorization_response_iss_parameter_supported"] == "true"
+    }
 }

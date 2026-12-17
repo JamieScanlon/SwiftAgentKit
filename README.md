@@ -156,8 +156,8 @@ All modules use Swift Logging for structured logging, providing cross-platform l
 
 ## Requirements
 
-- macOS 13.0+
-- Swift 5.9+
+- macOS 15.0+ / iOS 18.0+ / visionOS 2.0+
+- Swift 6.2.3+
 
 ### Known issue: Xcode MCP server (`xcrun mcpbridge`) before Xcode 27
 

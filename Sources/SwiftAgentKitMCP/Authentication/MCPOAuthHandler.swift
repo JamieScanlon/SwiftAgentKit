@@ -66,12 +66,13 @@ public final class MCPOAuthHandler: @unchecked Sendable {
     /// Attempts to connect to a remote MCP server with OAuth authentication
     public func connectToRemoteServer(
         client: MCPClient,
-        config: MCPConfig.RemoteServerConfig
+        config: MCPConfig.RemoteServerConfig,
+        rememberedEra: MCPProtocolEra? = nil
     ) async throws {
 
         do {
             // Attempt to connect with the provided server config
-            try await client.connectToRemoteServer(config: config)
+            try await client.connectToRemoteServer(config: config, rememberedEra: rememberedEra)
             logger.info(
                 "Successfully connected to remote MCP server without OAuth",
                 metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
@@ -89,8 +90,25 @@ public final class MCPOAuthHandler: @unchecked Sendable {
                 metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
             )
 
-            // Check if we have a stored token with configuration first
-            if let storedTokenWithConfig = try await tokenStorage.retrieveTokenWithConfig(for: config.name) {
+            // Credentials go only to the authorization server that issued them.
+            let stored = try await tokenStorage.retrieveTokenWithConfig(for: config.name)
+            let storedIsUsable = stored?.isIssued(
+                by: oauthFlowError.issuer, tokenEndpoint: oauthFlowError.additionalMetadata["token_endpoint"]) ?? false
+            if let stored, !storedIsUsable {
+                logger.warning(
+                    "The server uses another authorization server than the stored sign-in; signing in again",
+                    metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
+                )
+                // A configured client ID is registered with one server. An https client ID is a document any server reads.
+                let configuredClientID = config.authConfig == nil && config.clientID == nil
+                    ? nil : (try? extractOAuthCredentials(from: config))?.clientId
+                if let configuredClientID, configuredClientID == stored.clientId,
+                    !configuredClientID.hasPrefix("https://"),
+                    let previous = stored.issuer, let current = oauthFlowError.issuer {
+                    throw OAuthError.authorizationServerChanged(previous: previous, current: current)
+                }
+            }
+            if let storedTokenWithConfig = stored, storedIsUsable {
                 logger.info(
                     "Found stored OAuth token with config, retrying connection",
                     metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
@@ -103,7 +121,7 @@ public final class MCPOAuthHandler: @unchecked Sendable {
                 )
 
                 do {
-                    try await client.connectToRemoteServer(config: authenticatedConfig)
+                    try await client.connectToRemoteServer(config: authenticatedConfig, rememberedEra: rememberedEra)
                     logger.info(
                         "Successfully connected to remote MCP server with stored OAuth token",
                         metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
@@ -189,7 +207,8 @@ public final class MCPOAuthHandler: @unchecked Sendable {
                 tokenEndpoint: tokenEndpoint,
                 clientId: clientId,
                 clientSecret: clientSecret,
-                scope: oauthFlowError.scope
+                scope: oauthFlowError.scope,
+                issuer: oauthFlowError.issuer
             )
 
             // Store the new token with configuration
@@ -201,7 +220,7 @@ public final class MCPOAuthHandler: @unchecked Sendable {
                 with: tokenWithConfig
             )
 
-            try await client.connectToRemoteServer(config: authenticatedConfig)
+            try await client.connectToRemoteServer(config: authenticatedConfig, rememberedEra: rememberedEra)
             logger.info(
                 "Successfully connected to remote MCP server with new OAuth token",
                 metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name)))
@@ -255,7 +274,8 @@ public final class MCPOAuthHandler: @unchecked Sendable {
             requestTimeout: config.requestTimeout,
             maxRetries: config.maxRetries,
             clientID: config.clientID,
-            toolCallTimeout: config.toolCallTimeout
+            toolCallTimeout: config.toolCallTimeout,
+            protocolPin: config.protocolPin
         )
     }
 
@@ -306,7 +326,8 @@ public final class MCPOAuthHandler: @unchecked Sendable {
             requestTimeout: config.requestTimeout,
             maxRetries: config.maxRetries,
             clientID: config.clientID,
-            toolCallTimeout: config.toolCallTimeout
+            toolCallTimeout: config.toolCallTimeout,
+            protocolPin: config.protocolPin
         )
     }
 

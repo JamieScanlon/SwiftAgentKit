@@ -84,12 +84,13 @@ If you already run an HTTP server (e.g. Vapor on port 8080), you can add a route
        }
 
        /// Call this from your HTTP route (e.g. Vapor GET /auth/callback) with the query parameters from the redirect.
-       public func deliver(authorizationCode: String?, state: String?, error: String?, errorDescription: String?) {
+       public func deliver(authorizationCode: String?, state: String?, error: String?, errorDescription: String?, issuer: String?) {
            let result = OAuthCallbackServer.CallbackResult(
                authorizationCode: authorizationCode,
                state: state,
                error: error,
-               errorDescription: errorDescription
+               errorDescription: errorDescription,
+               issuer: issuer // the `iss` query parameter
            )
            lock.lock()
            let continuation = self.continuation
@@ -117,7 +118,8 @@ If you already run an HTTP server (e.g. Vapor on port 8080), you can add a route
            authorizationCode: code,
            state: state,
            error: error,
-           errorDescription: errorDescription
+           errorDescription: errorDescription,
+           issuer: req.query[String.self, at: "iss"]
        )
        let body = (error == nil)
            ? "Authentication successful. You can close this window."
@@ -147,7 +149,7 @@ If you already run an HTTP server (e.g. Vapor on port 8080), you can add a route
    let oauthHandler = MCPOAuthHandler(authenticator: authenticator)
    ```
 
-   In both cases, when OAuth is required the flow opens the auth URL and waits on your receiver’s `waitForCallback`; your route receives the redirect and calls `deliver(...)`, completing the flow. Forward the `state` query parameter unchanged — `OAuthAuthenticator` validates it against the value it sent. Ensure the redirect URI in your OAuth/MCP config matches your route (e.g. `http://localhost:8080/auth/callback`). Only one OAuth flow should be waiting at a time on a given receiver instance.
+   In both cases, when OAuth is required the flow opens the auth URL and waits on your receiver’s `waitForCallback`; your route receives the redirect and calls `deliver(...)`, completing the flow. Forward the `state` and `iss` (as `issuer`) query parameters unchanged — `OAuthAuthenticator` validates them. Ensure the redirect URI in your OAuth/MCP config matches your route (e.g. `http://localhost:8080/auth/callback`). Only one OAuth flow should be waiting at a time on a given receiver instance.
 
 ## Customization
 

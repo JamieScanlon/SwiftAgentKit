@@ -10,6 +10,14 @@ import Foundation
 @testable import SwiftAgentKit
 @testable import SwiftAgentKitMCP
 
+extension RemoteTransport {
+    /// Connects and sends `initialize`. `connect()` alone doesn't reach the server.
+    func connectAndInitialize() async throws {
+        try await connect()
+        try await send(Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.utf8), options: .init())
+    }
+}
+
 @Suite("RemoteTransport Connection Tests")
 struct RemoteTransportConnectionTests {
     
@@ -63,7 +71,7 @@ struct RemoteTransportConnectionTests {
         
         // Test that connection fails for nonexistent server
         do {
-            try await transport.connect()
+            try await transport.connectAndInitialize()
             #expect(Bool(false), "Should have failed to connect to nonexistent server")
         } catch let error as RemoteTransport.RemoteTransportError {
             // Should get a connection error
@@ -76,6 +84,8 @@ struct RemoteTransportConnectionTests {
             }
         }
         
+        await transport.disconnect()
+
         // Test that send fails when not connected
         do {
             let testData = "test".data(using: .utf8)!
@@ -148,7 +158,7 @@ struct RemoteTransportConnectionTests {
         
         // Connection should fail due to auth provider failure
         do {
-            try await transport.connect()
+            try await transport.connectAndInitialize()
             #expect(Bool(false), "Should have failed due to auth provider error")
         } catch let error as RemoteTransport.RemoteTransportError {
             switch error {
@@ -192,7 +202,7 @@ struct RemoteTransportConnectionTests {
             let startTime = Date()
             
             do {
-                try await transport.connect()
+                try await transport.connectAndInitialize()
                 #expect(Bool(false), "Should have failed to connect")
             } catch {
                 let elapsedTime = Date().timeIntervalSince(startTime)
@@ -309,7 +319,7 @@ struct RemoteTransportConnectionTests {
         // The actual network call will fail, but we're testing the error detection logic
         
         do {
-            try await transport.connect()
+            try await transport.connectAndInitialize()
             #expect(Bool(false), "Expected connection to fail")
         } catch let error as RemoteTransport.RemoteTransportError {
             switch error {

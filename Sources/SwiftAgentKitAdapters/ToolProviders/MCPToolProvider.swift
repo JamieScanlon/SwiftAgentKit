@@ -46,94 +46,37 @@ public struct MCPToolProvider: ToolProvider {
             guard clientTools.contains(where: { $0.name == toolCall.name }) else { continue }
             
             do {
-                // Convert ToolCall arguments to MCP Value format
-                let arguments = toolCall.argumentsToValue()
-                
-                if let contents = try await client.callTool(
-                    toolCall.name,
-                    arguments: arguments,
-                    timeoutSeconds: await client.toolCallTimeout
-                ) {
-                    // Text and image parts, in the order the tool returned them
-                    let parts = contents.toolResultParts
-                    
-                    // Extract resource content (file:// URIs)
-                    var fileResources: [[String: JSON]] = []
-                    for content in contents {
-                        let uri: String?
-                        let mimeType: String
-                        let text: String?
-                        switch content {
-                        case .resource(let resourceContent, _, _):
-                            uri = resourceContent.uri
-                            mimeType = resourceContent.mimeType ?? ""
-                            text = resourceContent.text
-                        case .resourceLink(let linkUri, let name, _, _, let linkMimeType, _):
-                            uri = linkUri
-                            mimeType = linkMimeType ?? ""
-                            text = name
-                        default:
-                            uri = nil
-                            mimeType = ""
-                            text = nil
-                        }
-                        if let uri = uri, uri.hasPrefix("file://") {
-                                do {
-                                    let fileURL = URL(string: uri)
-                                    if let fileURL = fileURL, fileURL.scheme == "file" {
-                                        // Read file data
-                                        let fileData = try Data(contentsOf: fileURL)
-                                        let base64Data = fileData.base64EncodedString()
-                                        
-                                        var resourceInfo: [String: JSON] = [
-                                            "uri": .string(uri),
-                                            "mimeType": .string(mimeType),
-                                            "data": .string(base64Data)
-                                        ]
-                                        
-                                        if let text = text {
-                                            resourceInfo["name"] = .string(text)
-                                        }
-                                        
-                                        fileResources.append(resourceInfo)
-                                        
-                                        logger.info(
-                                            "Read file resource from MCP tool",
-                                            metadata: SwiftAgentKitLogging.metadata(
-                                                ("toolName", .string(toolCall.name)),
-                                                ("uri", .string(uri)),
-                                                ("mimeType", .string(mimeType)),
-                                                ("size", .stringConvertible(fileData.count))
-                                            )
-                                        )
-                                    }
-                                } catch {
-                                    logger.warning(
-                                        "Failed to read file resource",
-                                        metadata: SwiftAgentKitLogging.metadata(
-                                            ("toolName", .string(toolCall.name)),
-                                            ("uri", .string(uri)),
-                                            ("error", .string(String(describing: error)))
-                                        )
-                                    )
-                                }
-                        }
-                    }
-                    
-                    // Build metadata with file resources if any
-                    var metadata: [String: JSON] = ["source": .string("mcp_tool")]
-                    if !fileResources.isEmpty {
-                        metadata["fileResources"] = .array(fileResources.map { .object($0) })
-                    }
-                    
-                    return ToolResult(
-                        success: true,
-                        parts: parts,
-                        metadata: .object(metadata),
-                        toolCallId: toolCall.id
-                    )
+                let outcome = try await client.callToolRaw(
+                    name: toolCall.name,
+                    arguments: JSONValue(.object(toolCall.argumentsToValue())),
+                    timeout: await client.toolCallTimeout.map { .seconds($0) }
+                )
+                let result = outcome.toolResult(toolCallId: toolCall.id)
+                var metadata: [String: JSON] = [:]
+                if case .object(let fields) = result.metadata { metadata = fields }
+                metadata["source"] = .string("mcp_tool")
+                let fileResources = fileResources(in: outcome.content, toolName: toolCall.name)
+                if !fileResources.isEmpty {
+                    metadata["fileResources"] = .array(fileResources.map { .object($0) })
                 }
+                return ToolResult(
+                    success: result.success,
+                    parts: result.parts,
+                    metadata: .object(metadata),
+                    toolCallId: toolCall.id,
+                    error: result.error
+                )
+            } catch MCPClient.MCPClientError.notConnected {
+                logger.warning(
+                    "Skipping disconnected MCP client",
+                    metadata: SwiftAgentKitLogging.metadata(
+                        ("toolName", .string(toolCall.name)),
+                        ("client", .string(clientName))
+                    )
+                )
+                continue
             } catch {
+                // The server may have run the tool, so the call isn't repeated on another client.
                 logger.warning(
                     "MCP client tool execution failed",
                     metadata: SwiftAgentKitLogging.metadata(
@@ -142,7 +85,12 @@ public struct MCPToolProvider: ToolProvider {
                         ("error", .string(String(describing: error)))
                     )
                 )
-                continue
+                return ToolResult(
+                    success: false,
+                    content: "",
+                    toolCallId: toolCall.id,
+                    error: "MCP tool failed: \(error.localizedDescription)"
+                )
             }
         }
         
@@ -152,6 +100,50 @@ public struct MCPToolProvider: ToolProvider {
             toolCallId: toolCall.id,
             error: "MCP tool not found or failed"
         )
+    }
+
+    /// The contents of the `file://` resources a result names.
+    private func fileResources(in content: [MCPContentBlock], toolName: String) -> [[String: JSON]] {
+        content.compactMap { block in
+            let uri: String
+            let mimeType: String?
+            let name: String?
+            switch block {
+            case .resource(let resourceURI, let type, let text, _): (uri, mimeType, name) = (resourceURI, type, text)
+            case .resourceLink(let linkURI, let linkName, _, let type, _, _): (uri, mimeType, name) = (linkURI, type, linkName)
+            default: return nil
+            }
+            guard let url = URL(string: uri), url.scheme == "file" else { return nil }
+            do {
+                let data = try Data(contentsOf: url)
+                logger.info(
+                    "Read file resource from MCP tool",
+                    metadata: SwiftAgentKitLogging.metadata(
+                        ("toolName", .string(toolName)),
+                        ("uri", .string(uri)),
+                        ("mimeType", .string(mimeType ?? "")),
+                        ("size", .stringConvertible(data.count))
+                    )
+                )
+                var resource: [String: JSON] = [
+                    "uri": .string(uri),
+                    "mimeType": .string(mimeType ?? ""),
+                    "data": .string(data.base64EncodedString()),
+                ]
+                if let name { resource["name"] = .string(name) }
+                return resource
+            } catch {
+                logger.warning(
+                    "Failed to read file resource",
+                    metadata: SwiftAgentKitLogging.metadata(
+                        ("toolName", .string(toolName)),
+                        ("uri", .string(uri)),
+                        ("error", .string(String(describing: error)))
+                    )
+                )
+                return nil
+            }
+        }
     }
 
     public func effectClass(for definition: ToolDefinition) async -> ToolEffectClass {

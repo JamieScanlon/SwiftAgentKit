@@ -51,7 +51,58 @@ Cancellation from ``withToolCallTimeout`` is **cooperative**. For stdio MCP, **d
 
 After disconnect, the client's cached tool list is retained. ``MCPClient.callTool`` checks **ownership before connectedness**: it returns `nil` for tool names this client does not advertise (so dispatch can continue), and throws ``MCPClientError/notConnected`` only for tools it still lists. ``MCPManager.toolCall`` skips a disconnected client for non-owned names and only surfaces ``MCPClientError/notConnected`` when an advertising client is down and no other client handled the call — so built-ins (`bash`, `think`, …) remain reachable via the orchestrator's fallthrough to `toolManager`.
 
-``MCPManager.toolCall`` still wraps with ``withToolCallTimeout`` as defense in depth; the client-level disconnect is the primary lever that resumes SDK waiters.
+``MCPManager.toolCall`` returns text and images only. ``MCPManager.callTool(_:orchestratorDefaultTimeout:)`` returns the complete result, with the tool's own error as a failure; ``MCPManager.setResultProjection(_:)`` replaces how it is built.
+
+## Protocol eras
+
+MCP has two incompatible wire forms. A **legacy** server opens with `initialize` (revisions up to `2025-11-25`). A **modern** one (`2026-07-28`) has no session: every request carries its version and capabilities. ``MCPClient`` speaks both and finds out which one a server speaks.
+
+- **HTTP:** the first request is modern. A `400` whose body isn't a modern error means legacy, and so does a `200` with any other JSON-RPC error. `401` and `403` start authorization. Every other status is a connection error and says nothing about the era.
+- **stdio:** `initialize` goes first. If the server rejects it, `server/discover` confirms the modern era on the same process. A server that exits or stays silent instead is started once more. That needs ``MCPClient/connect(protocolPin:rememberedEra:launch:)``, which ``MCPManager`` uses.
+
+Set `"protocol": "auto"`, `"modern"` or `"legacy"` on an entry in `mcpServers` or `remoteServers`. `auto` is the default. A pin never falls back. A legacy HTTP server that answers the first modern request with `404` or `405` needs `"protocol": "legacy"`.
+
+``MCPClient/connectionInfo`` has the era, the version, the server's capabilities and instructions, and what detection tried. To save the probe next time, store `connectionInfo.era` and pass it back as `rememberedEra`, or through the `rememberedEra` closure of ``MCPManager``. `detection.contradictsRemembered` says the stored era was wrong. After a failure, read ``MCPClient/detectionTrace`` or ``MCPManager/connectionFailures``, which have the HTTP status.
+
+## Raw tool calls
+
+``MCPClient/callToolRaw(name:arguments:meta:inputResponses:requestState:timeout:)`` returns everything the server answered: each content block (unknown ones too), structured content with its nulls, `isError`, `resultType` and input requests. ``MCPManager/callToolRaw(name:arguments:meta:inputResponses:requestState:timeout:)`` sends the call to the client that owns the tool.
+
+```swift
+let outcome = try await manager.callToolRaw(name: "book", arguments: ["day": "monday"])
+if outcome.resultType == MCPCallToolOutcome.inputRequired {
+    // Ask the user, then call again. This can happen later and in another process.
+    let final = try await manager.callToolRaw(
+        name: "book", arguments: ["day": "monday"],
+        inputResponses: answers, requestState: outcome.requestState)
+}
+```
+
+A `tools/call` is sent **once**. What the caller has to decide about is thrown as ``MCPCallError``:
+
+| Error | Meaning |
+|---|---|
+| `outcomeUnknown(reason:)` | The connection was lost. The tool may or may not have run. |
+| `authenticationRefreshed` | The server answered `401`. The credentials are new; the call was not sent again. |
+
+Requests that only read are repeated after a `5xx`, a network error or a `401`. Cancelling a call's task cancels that call and keeps the connection. A timeout closes it.
+
+## Input requests, list changes and logs
+
+Install these before connecting. With ``MCPManager``, use its `configureClient` closure, which also runs before a reconnect.
+
+```swift
+await client.setInputRequestHandler(MCPInputRequestHandler(kinds: [.formElicitation]) { request in
+    guard case .elicitation(let message, let schema, _) = request else { return .refused(reason: "unsupported") }
+    return .elicitationAccepted(content: try await askUser(message, schema))
+})
+await client.onListChanged([.tools]) { _ in try? await client.refreshTools() }
+try await client.setServerLogging(level: .warning) { message in print(message.data) }
+```
+
+- The handler answers **legacy** servers, which ask during a call. Only its kinds are declared. Without a handler the client declares none and answers "method not found". Modern servers ask through `input_required` results instead.
+- The handler is cancelled with its call. MCP doesn't say which call a request belongs to, so with several in flight it is cancelled when the last of them ends.
+- `listTools`, `listResources`, `listResourceTemplates` and `listPrompts` return one page with its `ttlMs` and `cacheScope`.
 
 ## New Architecture: Step-by-Step Usage
 

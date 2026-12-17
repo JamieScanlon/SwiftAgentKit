@@ -17,6 +17,15 @@ public enum A2AOrchestratorIntegration: Sendable, Equatable {
     case inlineExecution
 }
 
+/// Who lists and runs MCP tools when ``OrchestratorConfig/mcpEnabled`` is set.
+public enum MCPToolDispatch: Sendable, Equatable {
+    /// The orchestrator lists the manager's tools and calls them through ``MCPManager/callTool(_:orchestratorDefaultTimeout:)``.
+    case orchestrator
+    /// The host does, through a `ToolProvider` of its own in the orchestrator's `ToolManager`. The manager stays
+    /// attached only for its connections: it is created as usual and ends with `shutdown()`.
+    case host
+}
+
 /// Controls how the orchestrator integrates ACP agents: catalog registration vs inline execution.
 public enum ACPOrchestratorIntegration: Sendable, Equatable {
     /// ACP agents are not merged into the tool catalog and are not executed inline.
@@ -33,6 +42,8 @@ public struct OrchestratorConfig: Sendable {
     public let streamingEnabled: Bool
     /// Whether MCP (Model Context Protocol) tool usage is enabled
     public let mcpEnabled: Bool
+    /// Who lists and runs MCP tools.
+    public let mcpToolDispatch: MCPToolDispatch
     /// How A2A agents are registered and executed by the orchestrator.
     public let a2aIntegration: A2AOrchestratorIntegration
     /// How ACP agents are registered and executed by the orchestrator.
@@ -73,6 +84,8 @@ public struct OrchestratorConfig: Sendable {
     public let maxCorrectionRetries: Int
     public let correctionMessage: String
     public let correctionRole: MessageRole
+
+    var dispatchesMCPTools: Bool { mcpEnabled && mcpToolDispatch == .orchestrator }
 
     /// Whether A2A tools are merged into the orchestrator catalog.
     var a2aCatalogEnabled: Bool { a2aIntegration != .disabled }
@@ -117,8 +130,10 @@ public struct OrchestratorConfig: Sendable {
         rejectAssistantTurnWithNoToolCallsWhenToolsAvailable: Bool = false,
         maxCorrectionRetries: Int = 0,
         correctionMessage: String = "You must call a tool or indicate you are done.",
-        correctionRole: MessageRole = .user
+        correctionRole: MessageRole = .user,
+        mcpToolDispatch: MCPToolDispatch = .orchestrator
     ) {
+        self.mcpToolDispatch = mcpToolDispatch
         self.streamingEnabled = streamingEnabled
         self.mcpEnabled = mcpEnabled
         self.a2aIntegration = a2aIntegration
@@ -284,7 +299,7 @@ public actor SwiftAgentKitOrchestrator {
             var allTools: [ToolDefinition] = []
             
             // Get tools from MCP manager if enabled
-            if let mcpManager = mcpManager, config.mcpEnabled {
+            if let mcpManager = mcpManager, config.dispatchesMCPTools {
                 allTools.append(contentsOf: await mcpManager.availableTools())
             }
             
@@ -310,7 +325,7 @@ public actor SwiftAgentKitOrchestrator {
     public var allRegisteredTools: [RegisteredToolDescriptor] {
         get async {
             var allDescriptors: [RegisteredToolDescriptor] = []
-            if let mcpManager = mcpManager, config.mcpEnabled {
+            if let mcpManager = mcpManager, config.dispatchesMCPTools {
                 allDescriptors.append(contentsOf: await mcpManager.registeredToolDescriptors())
             }
             if let a2aManager = a2aManager, config.a2aCatalogEnabled {
@@ -1253,6 +1268,10 @@ public actor SwiftAgentKitOrchestrator {
         if let timeout = error as? ToolCallTimeoutError {
             return LLMResponse.complete(content: timeout.message, toolCallId: toolCallId)
         }
+        if let callError = error as? MCPCallError {
+            return LLMResponse.complete(
+                content: "Tool execution failed: \(callError.localizedDescription)", toolCallId: toolCallId)
+        }
         return LLMResponse.complete(content: "Tool execution failed: \(error)", toolCallId: toolCallId)
     }
     
@@ -1445,20 +1464,11 @@ public actor SwiftAgentKitOrchestrator {
         var abortedWithError: LLMResponse?
 
         // Try MCP manager first
-        if let mcpManager = mcpManager, config.mcpEnabled {
+        if let mcpManager = mcpManager, config.dispatchesMCPTools {
             do {
-                let mcpResponses = try await mcpManager.toolCall(toolCall, orchestratorDefaultTimeout: config.toolCallTimeout)
-                if let mcpResponses {
-                    let responsesWithID = mcpResponses.map { response in
-                        LLMResponse(
-                            content: response.content,
-                            toolCalls: response.toolCalls,
-                            metadata: response.metadata,
-                            isComplete: response.isComplete,
-                            toolCallId: toolCall.id
-                        )
-                    }
-                    callResponses.append(contentsOf: responsesWithID)
+                let result = try await mcpManager.callTool(toolCall, orchestratorDefaultTimeout: config.toolCallTimeout)
+                if let result {
+                    callResponses.append(llmResponseFromToolResult(result, toolCallId: toolCall.id))
                 }
             } catch {
                 abortedWithError = llmResponseFromToolExecutionError(error, toolCallId: toolCall.id)
@@ -1702,10 +1712,8 @@ public actor SwiftAgentKitOrchestrator {
         )
         let timeout = request.timeoutSeconds ?? config.toolCallTimeout
         do {
-            if let mcpManager = mcpManager, config.mcpEnabled,
-               let responses = try await mcpManager.toolCall(call, orchestratorDefaultTimeout: timeout),
-               let first = responses.first {
-                let result = ToolResult(success: true, content: first.content, metadata: .object([:]), toolCallId: request.toolCallID)
+            if let mcpManager = mcpManager, config.dispatchesMCPTools,
+               let result = try await mcpManager.callTool(call, orchestratorDefaultTimeout: timeout) {
                 let meta = ToolInvocationMetadata(
                     conversationID: conversationID ?? request.conversationID,
                     runID: invocationRunID,
@@ -1764,6 +1772,19 @@ public actor SwiftAgentKitOrchestrator {
                     ]),
                     toolCallId: request.toolCallID,
                     error: timeout.message
+                )
+            } else if let callError = error as? MCPCallError {
+                let errorClass: String
+                switch callError {
+                case .outcomeUnknown: errorClass = "outcome_unknown"
+                case .authenticationRefreshed: errorClass = "authentication_refreshed"
+                }
+                failed = ToolResult(
+                    success: false,
+                    content: "",
+                    metadata: .object(["errorClass": .string(errorClass)]),
+                    toolCallId: request.toolCallID,
+                    error: callError.localizedDescription
                 )
             } else if let mcpError = error as? MCPClient.MCPClientError {
                 failed = ToolResult(
