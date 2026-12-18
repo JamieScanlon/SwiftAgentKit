@@ -17,10 +17,10 @@ import Synchronization
 /// Creates a MCPClient for every available server
 /// Dispatches tool calls to clients
 ///
-/// For remote servers that require OAuth, pass an ``MCPOAuthHandler``
-/// so the manager can complete the manual OAuth flow (callback server, token exchange, storage)
-/// instead of only logging and failing. Without a handler, ``OAuthManualFlowRequired`` is
-/// surfaced and the server is added to the failed list.
+/// Remote servers that require OAuth sign in through an ``MCPOAuthHandler``: the one passed to ``init``, or a default
+/// one, which opens the browser and waits up to five minutes. To connect and reconnect with stored sign-ins only, pass
+/// `MCPOAuthHandler(allowsNewSignIn: false)`: a server that needs a new sign-in then fails with
+/// ``OAuthManualFlowRequired`` and is added to the failed list.
 public actor MCPManager {
     private let logger: Logger
     private let connectionTimeout: TimeInterval
@@ -53,9 +53,10 @@ public actor MCPManager {
     /// - Parameters:
     ///   - connectionTimeout: Timeout for MCP connections.
     ///   - logger: Optional logger; a default is created if nil.
-    ///   - oauthHandler: Optional OAuth handler. When set, remote servers that require manual OAuth
-    ///     are connected via the handler (callback server, token exchange, storage). When nil,
-    ///     such servers fail with ``OAuthManualFlowRequired`` and are not opened in a browser.
+    ///   - oauthHandler: How remote servers that require OAuth sign in: callback, token exchange and storage. When
+    ///     nil, ``initialize(configFileURL:)`` and ``reconnectClient(named:)`` use a default ``MCPOAuthHandler``,
+    ///     which opens the browser to sign in. Pass `MCPOAuthHandler(allowsNewSignIn: false)` to never start a new
+    ///     sign-in.
     ///   - configureClient: See ``ClientConfiguration``.
     ///   - rememberedEra: See ``RememberedEra``.
     public init(
@@ -568,7 +569,7 @@ public actor MCPManager {
         
         // Create clients for remote servers (HTTP/HTTPS).
         // Use the provided oauthHandler, or create a default so remote servers requiring
-        // manual OAuth can complete the flow.
+        // manual OAuth can complete the flow. Documented in init.
         let effectiveOAuthHandler: MCPOAuthHandler?
         if !config.remoteServers.isEmpty {
             effectiveOAuthHandler = oauthHandler ?? MCPOAuthHandler()

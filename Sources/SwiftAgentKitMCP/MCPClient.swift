@@ -208,18 +208,38 @@ public actor MCPClient {
 
     private func watchForDisconnect(of client: Client, generation: Int) {
         Task { [weak self] in
-            try? await client.waitUntilDisconnected()
-            await self?.connectionEnded(generation: generation)
+            var reason: (any Error)?
+            do { try await client.waitUntilDisconnected() } catch { reason = error }
+            await self?.connectionEnded(generation: generation, reason: reason)
         }
     }
 
     /// The server closed the connection: later calls fail fast with ``MCPClientError/notConnected``.
-    private func connectionEnded(generation: Int) {
+    private func connectionEnded(generation: Int, reason: (any Error)?) {
         guard generation == self.generation, client != nil else { return }
-        logger.warning(
-            "The MCP server closed the connection; reconnect before further use",
-            metadata: SwiftAgentKitLogging.metadata(("client", .string(name))))
+        let message: Logger.Message = reason.flatMap(MCPSessionExpiredError.find) == nil
+            ? "The MCP server closed the connection; reconnect before further use"
+            : "The MCP server no longer knows the session; reconnect before further use"
+        logger.warning(message, metadata: SwiftAgentKitLogging.metadata(("client", .string(name))))
         clearSession()
+    }
+
+    /// The session error in `error`, after forgetting the session, when `client` is still this one's.
+    private func expiredSession(in error: any Error, of client: Client) -> MCPSessionExpiredError? {
+        guard let expired = MCPSessionExpiredError.find(in: error) else { return nil }
+        if self.client === client { clearSession() }
+        return expired
+    }
+
+    /// Runs a request of `client`, reporting a forgotten session as ``MCPSessionExpiredError``.
+    private func request<T: Sendable>(
+        on client: Client, _ body: @Sendable (Client) async throws -> T
+    ) async throws -> T {
+        do {
+            return try await body(client)
+        } catch {
+            throw expiredSession(in: error, of: client) ?? error
+        }
     }
 
     private func mapConnectionError(_ error: any Error) -> any Error {
@@ -547,6 +567,7 @@ public actor MCPClient {
             }
         } catch {
             if error is WallClockTimeout { clearSession() }
+            if let expired = expiredSession(in: error, of: client) { throw expired }
             throw mapConnectionError(error)
         }
         toolInputSchemasByName = Dictionary(
@@ -696,6 +717,7 @@ public actor MCPClient {
                 metadata: SwiftAgentKitLogging.metadata(("client", .string(name))))
             throw ToolCallTimeoutError(timeout: seconds, toolName: parameters.name)
         } catch {
+            if let expired = expiredSession(in: error, of: client) { throw expired }
             throw mapCallError(error, era: era)
         }
     }
@@ -752,6 +774,8 @@ public actor MCPClient {
             }
         } catch let timeout as WallClockTimeout {
             throw MCPRequestTimeoutError(method: method, timeout: timeout.limit.timeInterval)
+        } catch {
+            throw expiredSession(in: error, of: client) ?? error
         }
     }
 
@@ -809,7 +833,8 @@ public actor MCPClient {
                 uri: uri, inputResponses: inputResponses?.mapValues { .unknown($0.mcpValue) }, requestState: requestState),
             meta: addingLogLevel(to: nil))
         return try MCPReadResourceOutcome(
-            rawResult: try await connectedClient().perform(request), requestedURI: uri)
+            rawResult: try await self.request(on: connectedClient()) { try await $0.perform(request) },
+            requestedURI: uri)
     }
 
     /// Calls `handler` when the server says one of its lists changed. `nil` stops it.
@@ -991,21 +1016,25 @@ public actor MCPClient {
 
     func getResources() async throws {
         let client = try connectedClient()
-        resources = try await Self.allPages(logger: logger) { cursor in
-            let page = try await client.listResources(cursor: cursor)
-            return (page.resources, page.nextCursor)
+        resources = try await request(on: client) { [logger] client in
+            try await Self.allPages(logger: logger) { cursor in
+                let page = try await client.listResources(cursor: cursor)
+                return (page.resources, page.nextCursor)
+            }
         }
     }
 
     func subscribeToResource(_ uri: String) async throws {
-        try await connectedClient().subscribeToResource(uri: uri)
+        try await request(on: connectedClient()) { try await $0.subscribeToResource(uri: uri) }
     }
     
     func getPrompts() async throws {
         let client = try connectedClient()
-        prompts = try await Self.allPages(logger: logger) { cursor in
-            let page = try await client.listPrompts(cursor: cursor)
-            return (page.prompts, page.nextCursor)
+        prompts = try await request(on: client) { [logger] client in
+            try await Self.allPages(logger: logger) { cursor in
+                let page = try await client.listPrompts(cursor: cursor)
+                return (page.prompts, page.nextCursor)
+            }
         }
     }
     
@@ -1014,7 +1043,7 @@ public actor MCPClient {
             throw MCPClientError.notConnected
         }
         let stringArguments = try Self.promptArgumentsAsStrings(arguments)
-        return try await client.getPrompt(name: name, arguments: stringArguments).messages
+        return try await request(on: client) { try await $0.getPrompt(name: name, arguments: stringArguments).messages }
     }
 
     /// Converts MCP ``Value`` arguments to strings for ``Client/getPrompt``, which expects `[String: String]`.

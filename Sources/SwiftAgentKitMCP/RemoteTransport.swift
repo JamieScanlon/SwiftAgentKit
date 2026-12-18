@@ -73,6 +73,10 @@ public actor RemoteTransport: Transport {
     private var lastInitialize: Data?
     /// The HTTP status of the last request that failed with one.
     private(set) var lastFailureStatus: Int?
+    /// Whether the server gave this connection a session ID.
+    private var hadSession = false
+    /// Whether the server forgot the session, which ended the connection.
+    private var sessionEnded = false
 
     /// Requests that only read, or that are safe to repeat.
     static let resendableMethods: Set<String> = [
@@ -155,10 +159,16 @@ public actor RemoteTransport: Transport {
         inner = transport
         hasSucceeded = false
         lastFailureStatus = nil
+        hadSession = false
+        sessionEnded = false
         let incoming = await transport.receive()
-        pump = Task {
+        pump = Task { [weak self] in
             do {
-                for try await message in incoming { continuation.yield(message) }
+                for try await message in incoming {
+                    // The error a server sends with its 404 would hide that the session ended.
+                    if await self?.sessionWasForgotten(by: transport) == true { return }
+                    continuation.yield(message)
+                }
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)
@@ -195,6 +205,8 @@ public actor RemoteTransport: Transport {
         var retries = 0
         while true {
             guard let inner else { throw RemoteTransportError.notConnected }
+            if sessionEnded { throw MCPSessionExpiredError() }
+            if method != Initialize.name, await sessionWasForgotten(by: inner) { throw MCPSessionExpiredError() }
             let failure: any Swift.Error
             do {
                 if method == DiscoverServer.name {
@@ -203,12 +215,21 @@ public actor RemoteTransport: Transport {
                     try await inner.send(data, options: options)
                 }
                 hasSucceeded = true
+                // A 404 with a JSON-RPC error ends the session without a failure.
+                if await sessionWasForgotten(by: inner) { throw MCPSessionExpiredError() }
+                if !hadSession, await inner.sessionID != nil { hadSession = true }
                 return
+            } catch let error as MCPSessionExpiredError {
+                throw error
             } catch {
                 failure = Self.unwrapped(error)
             }
             try Task.checkCancellation()
 
+            if let status = failure as? HTTPStatusError, status.isSessionExpired {
+                lastFailureStatus = status.statusCode
+                throw endSession()
+            }
             if let status = failure as? HTTPStatusError {
                 lastFailureStatus = status.statusCode
                 if status.statusCode == 401 || status.statusCode == 403 {
@@ -264,6 +285,36 @@ public actor RemoteTransport: Transport {
 
     public func authorizationDuration(of id: ID, since start: ContinuousClock.Instant) async -> Duration? {
         await inner?.authorizationDuration(of: id, since: start)
+    }
+
+    // MARK: - Session
+
+    /// Whether `transport` lost the session the server gave it, and if so ends the connection.
+    ///
+    /// The SDK drops the session ID when the server answers `404` to it, or when the server's event stream does.
+    private func sessionWasForgotten(by transport: HTTPClientTransport) async -> Bool {
+        if sessionEnded { return true }
+        guard hadSession, transport === inner, await transport.sessionID == nil, transport === inner else {
+            return false
+        }
+        endSession()
+        return true
+    }
+
+    /// Ends the connection because the server no longer knows its session, usually after a restart.
+    ///
+    /// Every request still waiting fails with ``MCPSessionExpiredError``, and so does every later one. MCP asks the
+    /// client to start a new session, which connecting again does.
+    @discardableResult
+    private func endSession() -> MCPSessionExpiredError {
+        let error = MCPSessionExpiredError()
+        guard !sessionEnded else { return error }
+        sessionEnded = true
+        logger.warning(
+            "The MCP server no longer knows the session; closing the connection",
+            metadata: SwiftAgentKitLogging.metadata(("serverURL", .string(serverURL.absoluteString))))
+        messageContinuation?.finish(throwing: error)
+        return error
     }
 
     // MARK: - Errors

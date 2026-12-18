@@ -25,6 +25,9 @@ public final class MCPOAuthHandler: @unchecked Sendable {
     private let authenticator: OAuthAuthenticator
     public let tokenStorage: OAuthTokenStorage
     private let logger: Logger
+    /// Whether a server that needs a new sign-in gets one. When `false`, stored sign-ins are still used, and a server
+    /// that needs a new one fails with ``OAuthManualFlowRequired``.
+    public let allowsNewSignIn: Bool
 
     /// **Customizing where the OAuth callback is received**
     ///
@@ -41,12 +44,17 @@ public final class MCPOAuthHandler: @unchecked Sendable {
     ///   - logger: Optional logger; if nil, a default scoped to `.mcp("MCPOAuthHandler")` is used.
     ///   - callbackReceiver: **Convenience:** Optional OAuth callback receiver. When provided (and `authenticator` is nil), the manual OAuth flow uses this instead of the built-in callback server. Ignored if `authenticator` is non-nil.
     ///   - authenticator: Optional OAuth authenticator. When provided, it is used for the manual OAuth flow and `callbackReceiver` is ignored. When nil and `callbackReceiver` is non-nil, an ``OAuthAuthenticator(callbackReceiver:)`` is created. When both are nil, a default ``OAuthAuthenticator()`` is used (built-in callback server).
+    ///   - allowsNewSignIn: Whether a server that needs a new sign-in gets one: the default authenticator opens the
+    ///     browser and waits up to five minutes. Pass `false` to connect, or reconnect, with stored sign-ins only; a
+    ///     server that needs a new one then fails with ``OAuthManualFlowRequired``.
     public init(
         tokenStorage: OAuthTokenStorage? = nil,
         logger: Logger? = nil,
         callbackReceiver: (any OAuthCallbackReceiver)? = nil,
-        authenticator: OAuthAuthenticator? = nil
+        authenticator: OAuthAuthenticator? = nil,
+        allowsNewSignIn: Bool = true
     ) {
+        self.allowsNewSignIn = allowsNewSignIn
         self.logger = logger ?? SwiftAgentKitLogging.logger(for: .mcp("MCPOAuthHandler"))
         if let authenticator = authenticator {
             self.authenticator = authenticator
@@ -152,6 +160,13 @@ public final class MCPOAuthHandler: @unchecked Sendable {
                     // Token might be expired, remove it and continue to request new one
                     try? await tokenStorage.removeToken(for: config.name)
                 }
+            }
+
+            guard allowsNewSignIn else {
+                logger.info(
+                    "The remote MCP server needs a new sign-in, which this handler doesn't start",
+                    metadata: SwiftAgentKitLogging.metadata(("server", .string(config.name))))
+                throw oauthFlowError
             }
 
             // Extract token endpoint and client ID from the OAuth flow error

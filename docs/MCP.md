@@ -87,6 +87,8 @@ A `tools/call` is sent **once**. What the caller has to decide about is thrown a
 
 Requests that only read are repeated after a `5xx`, a network error or a `401`. Cancelling a call's task cancels that call and keeps the connection. A timeout closes it.
 
+A server before the `2026-07-28` revision that restarts forgets its sessions and answers `404` to them. The client then closes the connection: the request fails with ``MCPSessionExpiredError``, and the client is no longer connected. The server didn't run that request. Connect again, or call ``MCPManager/reconnectClient(named:)``, to start a new session.
+
 ## Input requests, list changes and logs
 
 Install these before connecting. With ``MCPManager``, use its `configureClient` closure, which also runs before a reconnect.
