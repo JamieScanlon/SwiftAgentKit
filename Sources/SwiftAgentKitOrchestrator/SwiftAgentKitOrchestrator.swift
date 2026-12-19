@@ -433,9 +433,9 @@ public actor SwiftAgentKitOrchestrator {
     ///   - llm: The LLM protocol implementation.
     ///   - config: Orchestrator configuration (streaming, MCP, A2A, timeouts, etc.).
     ///   - mcpManager: Pre-built MCP manager; if nil and `config.mcpEnabled` is true, one is created.
-    ///   - mcpOAuthHandler: Optional OAuth handler for remote MCP servers. When set and the orchestrator
-    ///     creates its own MCPManager, that manager will use this handler so remote servers requiring
-    ///     manual OAuth can complete the flow. Ignored if `mcpManager` is provided.
+    ///   - mcpOAuthHandler: Optional OAuth handler for remote MCP servers, for the MCPManager the orchestrator
+    ///     creates. When nil, that manager uses a default one, which opens the browser to sign in. Pass
+    ///     `MCPOAuthHandler(allowsNewSignIn: false)` to never start a new sign-in. Ignored if `mcpManager` is provided.
     ///   - a2aManager: Pre-built A2A manager; if nil and `config.a2aIntegration` is not `.disabled`, one is created.
     ///   - acpManager: Pre-built ACP manager; if nil and `config.acpCatalogEnabled`, one is created.
     ///   - toolManager: Optional ToolManager for generic function tools.

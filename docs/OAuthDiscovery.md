@@ -200,6 +200,7 @@ Once protected resource metadata is discovered, the system discovers the authori
 
 - Authorization server metadata must name the issuer it was fetched for. Only a missing or extra `/` after the host is tolerated.
 - An `iss` in the authorization response must be that issuer exactly. If the server advertises `authorization_response_iss_parameter_supported`, a response without `iss` is refused. Custom `OAuthCallbackReceiver`s must pass the parameter on as `CallbackResult.issuer`.
+- When a server needs a new sign-in, `MCPOAuthHandler` opens the browser and waits up to five minutes. `MCPManager` uses a default handler when it is given none. To connect and reconnect with stored sign-ins only, pass `MCPOAuthHandler(allowsNewSignIn: false)`: a server that needs a new sign-in then fails with `OAuthManualFlowRequired`.
 - Stored tokens and client IDs are used only at the issuer they came from. When an MCP server moves to another one, the client registers again. A client ID you configured yourself fails with `OAuthError.authorizationServerChanged` instead: configure one for the new server, then call `MCPOAuthHandler.removeAuthentication(for:)`.
 
 ### PKCE (Proof Key for Code Exchange)

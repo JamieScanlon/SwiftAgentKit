@@ -131,3 +131,23 @@ public struct MCPRequestTimeoutError: LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? { "The MCP server didn't answer \(method) within \(timeout) seconds" }
 }
+
+/// The server no longer knows the connection's session, usually because it restarted. It answered `404` to the
+/// session's ID, as servers before the `2026-07-28` revision do.
+///
+/// The connection is closed, and the client is no longer connected: connect again to start a new session. The server
+/// didn't run the request it answered with the `404`. A request that was still waiting for its answer may have run.
+public struct MCPSessionExpiredError: LocalizedError, Sendable, Equatable {
+    public init() {}
+
+    public var errorDescription: String? {
+        "The MCP server no longer knows the session, possibly because it restarted. Connect again to start a new one"
+    }
+
+    /// `error`, or the error it wraps, when it is this one.
+    static func find(in error: any Error) -> MCPSessionExpiredError? {
+        if let expired = error as? MCPSessionExpiredError { return expired }
+        if case .transportError(let underlying)? = error as? MCPError { return find(in: underlying) }
+        return nil
+    }
+}

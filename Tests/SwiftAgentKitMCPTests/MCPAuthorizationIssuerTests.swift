@@ -206,6 +206,33 @@ struct MCPAuthorizationIssuerTests {
         #expect(try JSONDecoder().decode(OAuthTokenWithConfig.self, from: old).issuer == nil)
     }
 
+    @Test("A handler that starts no sign-in uses a stored one, and fails without opening the browser otherwise")
+    func noNewSignIn() async throws {
+        let world = try await World()
+        let storage = InMemoryTokenStorage()
+        let browser = Browser(issuer: nil)
+        let handler = MCPOAuthHandler(
+            tokenStorage: storage,
+            authenticator: OAuthAuthenticator(
+                callbackReceiver: browser, tokenExchanger: Exchanger(),
+                urlOpener: { url in browser.visited.withLock { $0.append(url) } }),
+            allowsNewSignIn: false)
+        let config = MCPConfig.RemoteServerConfig(name: "server", url: world.mcp.url.absoluteString, maxRetries: 1)
+
+        let client = MCPClient(name: "test", connectionTimeout: 10)
+        await #expect(throws: OAuthManualFlowRequired.self) {
+            try await handler.connectToRemoteServer(client: client, config: config)
+        }
+        #expect(browser.visited.withLock { $0.isEmpty })
+        #expect(await client.state == .notConnected)
+
+        _ = try await connect(world, storage)
+        try await handler.connectToRemoteServer(client: client, config: config)
+        #expect(await client.state == .connected)
+        #expect(browser.visited.withLock { $0.isEmpty })
+        await client.shutdown()
+    }
+
     @Test("A configured client ID isn't sent to another issuer")
     func configuredClientID() async throws {
         let world = try await World()
